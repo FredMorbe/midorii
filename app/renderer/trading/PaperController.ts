@@ -5,8 +5,9 @@ import type { RunStats } from '../../../shared/engine/summary.js';
 import type { LiveResult } from '../../../shared/engine/liveSession.js';
 import type { VisualsSink } from './accountCharts';
 import { accountFigures, type AccountFigures } from '../replay/accountFigures';
-import { tradeBook, tradeHistory, type ClosedTrade, type HistoryRow, type TradeBook } from '../replay/tradeBook';
+import { bracketLevelsOf, tradeBook, tradeHistory, type ClosedTrade, type HistoryRow, type TradeBook } from '../replay/tradeBook';
 import { STATE_INPUT } from '../replay/replayIndicator';
+import { assertOrderLevel } from '../replay/replayLevels';
 import { costsOf, positionModeOf, type PaperSettings } from './paperSettings';
 import type { ControlledPosition, TradingController } from './TradingController';
 import { visualState } from './visualState';
@@ -439,8 +440,45 @@ export class PaperController implements TradingController {
     moveOrder(orderId: number, price: number): void {
         const order = this.session.broker.pending.find((o) => o.id === orderId);
         if (!order) throw new Error('That order is no longer working — it may have filled or been cancelled.');
-        const moved = this.session.modifyOrder(orderId, order.type === 'stop' ? { stopPrice: price } : { limitPrice: price });
+        const patch: Partial<OrderSpec> = order.type === 'stop' ? { stopPrice: price } : { limitPrice: price };
+        /* The plan travels with the entry. A level planned as a price would otherwise stay where
+         * it was while the entry moved under it, and the distances somebody chose would be
+         * whatever the drag happened to leave. A level planned as a distance already follows. */
+        const from = order.limitPrice ?? order.stopPrice;
+        const bracket = order.bracket;
+        if (bracket && from != null && (bracket.stopLoss != null || bracket.takeProfit != null)) {
+            const shift = (level: number): number => Number((level + (price - from)).toFixed(8));
+            patch.bracket = {
+                ...bracket,
+                ...(bracket.stopLoss != null ? { stopLoss: shift(bracket.stopLoss) } : {}),
+                ...(bracket.takeProfit != null ? { takeProfit: shift(bracket.takeProfit) } : {}),
+            };
+        }
+        const moved = this.session.modifyOrder(orderId, patch);
         if (!moved) throw new Error('The account would not move that order.');
+        this.settled();
+    }
+
+    /**
+     * Change the stop or target a resting order will carry — what a drag on its planned line
+     * reaches. A level left out stays; one planned as a distance is turned into the price it
+     * stands for, so that exactly one thing says where each level is.
+     */
+    protectOrder(orderId: number, levels: ProtectionLevels): void {
+        const order = this.session.broker.pending.find((o) => o.id === orderId && !o.reduceOnly);
+        if (!order) throw new Error('That order is no longer working — it may have filled or been cancelled.');
+        const price = order.limitPrice ?? order.stopPrice;
+        if (price == null) throw new Error('That order has no price to hold a stop or target against.');
+        const planned = bracketLevelsOf(order.side, price, order.bracket);
+        const stop = 'stopLoss' in levels ? levels.stopLoss ?? null : planned.stopLoss;
+        const target = 'takeProfit' in levels ? levels.takeProfit ?? null : planned.takeProfit;
+        if (stop != null) assertOrderLevel('stop', order.side, price, stop);
+        if (target != null) assertOrderLevel('target', order.side, price, target);
+        const bracket = stop == null && target == null
+            ? null
+            : { ...(stop != null ? { stopLoss: stop } : {}), ...(target != null ? { takeProfit: target } : {}) };
+        const amended = this.session.modifyOrder(orderId, { bracket });
+        if (!amended) throw new Error('The account would not change that order.');
         this.settled();
     }
 
@@ -509,7 +547,9 @@ export class PaperController implements TradingController {
         /* `ordersMovable` is added here rather than inside `visualState`, which a REPLAY shares:
          * a paper account answers `moveOrder` and a replay does not, and the flag is about what
          * the account can be asked to do rather than about how it is drawn. */
-        const state = { ...visualState(this.session.broker, this.price(), this.boundSymbol), ordersMovable: true };
+        const drawn = visualState(this.session.broker, this.price(), this.boundSymbol);
+        // A paper account amends the plan on any order it holds — see `protectOrder`.
+        const state = { ...drawn, ordersMovable: true, orders: drawn.orders.map((o) => ({ ...o, levelsMovable: true })) };
         this.indicator.setInput(STATE_INPUT, JSON.stringify(state));
     }
 

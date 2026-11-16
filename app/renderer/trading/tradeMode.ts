@@ -591,6 +591,8 @@ export function installTradeMenu(opts: TradeModeOptions): TradeModeHandle {
                 ticker: contractName,
                 dealing,
                 accountName: account.name,
+                // So the pending entries it places outlive this controller — see ProjectXControllerOptions.
+                accountKey,
                 live: projectxVenue?.live === true,
                 notify: (message, kind) => ws.toast(message, kind === 'success' ? 'success' : kind),
             });
@@ -647,6 +649,8 @@ export function installTradeMenu(opts: TradeModeOptions): TradeModeHandle {
             showAccountMarket(accountKey, 'capital', market, () => startCapital());
             live = new CapitalController({
                 epic: resolved.ticker,
+                // So the stop and target planned on a resting order outlive this controller.
+                accountKey,
                 notify: (message, kind) => ws.toast(message, kind === 'success' ? 'success' : kind),
                 // Stamped onto every journal entry, so a demo run can never be totalled
                 // together with a live one.

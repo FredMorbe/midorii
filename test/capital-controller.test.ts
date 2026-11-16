@@ -9,6 +9,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const { chime } = vi.hoisted(() => ({ chime: vi.fn() }));
 vi.mock('../app/renderer/trading/fillChime', () => ({ chime }));
 
+import { flattenAll } from '../app/renderer/trading/propBand';
 import { CapitalController } from '../app/renderer/trading/CapitalController';
 import type { LiveTradeRecord } from '../app/renderer/trading/CapitalController';
 import type {
@@ -1136,4 +1137,281 @@ it.each(['rejected', 'unknown'])('releases a settled %s cancellation so the call
     await c.settle();
     expect(complete).toHaveBeenCalledOnce();
     expect(c.hasWorkingDeal('order-1')).toBe(true);
+});
+
+describe('a read asked for while another is running', () => {
+    it('is not dropped — the running read may have left before the change landed', async () => {
+        let reads = 0;
+        let release: (rows: MidoriCapitalPosition[]) => void = () => {};
+        stubVenue({
+            positions: () => {
+                reads += 1;
+                return reads === 1 ? new Promise<MidoriCapitalPosition[]>((resolve) => { release = resolve; }) : Promise.resolve([]);
+            },
+        });
+        const c = new CapitalController({ epic: 'EURUSD', notify: noop });
+        c.refreshVisuals();
+        await settle();
+        c.refreshVisuals();
+        await settle();
+        expect(reads).toBe(1);
+        release([]);
+        await settle();
+        expect(reads).toBe(2);
+    });
+
+    it('is answered with what the follow-up read found', async () => {
+        let reads = 0;
+        let release: (rows: MidoriCapitalPosition[]) => void = () => {};
+        stubVenue({
+            positions: () => {
+                reads += 1;
+                return reads === 1 ? new Promise<MidoriCapitalPosition[]>((resolve) => { release = resolve; }) : Promise.resolve([venuePosition()]);
+            },
+        });
+        const c = new CapitalController({ epic: 'EURUSD', notify: noop });
+        c.refreshVisuals();
+        await settle();
+        const second = c.start();
+        release([]);
+        await second;
+        // The first read said flat; the answer given to the second caller is the later one.
+        expect(c.positions()).toHaveLength(1);
+        c.stop();
+    });
+});
+
+describe('saying what filled and what closed', () => {
+    const said = (n: ReturnType<typeof notify>) => n.messages().filter((m) => /^(Filled|Closed) /.test(m));
+
+    /** A venue whose positions are whatever the test says they are right now. */
+    function venueHolding() {
+        let held: MidoriCapitalPosition[] = [];
+        stubVenue({ positions: () => Promise.resolve(held) });
+        return { set: (rows: MidoriCapitalPosition[]) => { held = rows; } };
+    }
+
+    it('says nothing about a position that was already open when the chart came up', async () => {
+        const venue = venueHolding();
+        venue.set([venuePosition()]);
+        const n = notify();
+        const c = new CapitalController({ epic: 'EURUSD', notify: n.fn });
+        c.refreshVisuals();
+        await settle();
+        expect(c.positions()).toHaveLength(1);
+        expect(said(n)).toEqual([]);
+    });
+
+    it('announces a position that was not there at the last read — once', async () => {
+        const venue = venueHolding();
+        const n = notify();
+        const c = new CapitalController({ epic: 'EURUSD', notify: n.fn });
+        c.refreshVisuals();
+        await settle();
+        venue.set([venuePosition()]);
+        c.refreshVisuals();
+        await settle();
+        c.refreshVisuals();
+        await settle();
+        expect(said(n)).toEqual(['Filled — long 1000 EURUSD at 1.09241']);
+    });
+
+    it('announces a position that has gone, without a result the venue has not stated', async () => {
+        const venue = venueHolding();
+        venue.set([venuePosition({ direction: 'SELL' })]);
+        const n = notify();
+        const c = new CapitalController({ epic: 'EURUSD', notify: n.fn });
+        c.refreshVisuals();
+        await settle();
+        venue.set([]);
+        c.refreshVisuals();
+        await settle();
+        expect(said(n)).toEqual(['Closed short 1000 EURUSD']);
+    });
+
+    it('does not repeat what the press that caused it has already said', async () => {
+        let open = false;
+        stubVenue({
+            positions: () => Promise.resolve(open ? [venuePosition()] : []),
+            openPosition: () => { open = true; return Promise.resolve(accepted()); },
+            closePosition: () => { open = false; return Promise.resolve(accepted({ status: 'CLOSED' })); },
+        });
+        const n = notify();
+        const c = new CapitalController({ epic: 'EURUSD', notify: n.fn });
+        c.refreshVisuals();
+        await settle();
+        c.order({ side: 'buy', size: 1000, type: 'market' });
+        await settle();
+        c.closeOne(c.positions()[0]!.id);
+        await settle();
+        expect(n.messages().some((m) => /filled at 1\.0925/.test(m))).toBe(true);
+        expect(said(n)).toEqual([]);
+    });
+
+    it('says nothing for an account nobody is sitting at', async () => {
+        const venue = venueHolding();
+        const n = notify();
+        const c = new CapitalController({ epic: 'EURUSD', notify: n.fn, silent: true });
+        c.refreshVisuals();
+        await settle();
+        venue.set([venuePosition()]);
+        c.refreshVisuals();
+        await settle();
+        venue.set([]);
+        c.refreshVisuals();
+        await settle();
+        expect(said(n)).toEqual([]);
+    });
+});
+
+describe('flatten on a Capital.com account', () => {
+    it('closes the position and takes the pending order off the book', async () => {
+        const { calls } = stubVenue({
+            positions: () => Promise.resolve([venuePosition()]),
+            workingOrders: () => Promise.resolve([venueOrder({ dealId: 'order-9', orderLevel: 1.08 })]),
+        });
+        const c = new CapitalController({ epic: 'EURUSD', notify: noop });
+        c.refreshVisuals();
+        await settle();
+        flattenAll(c);
+        await settle();
+        expect(calls.filter((x) => x.name === 'closePosition')).toHaveLength(1);
+        expect(calls.filter((x) => x.name === 'cancelOrder').map((x) => x.arg)).toEqual(['order-9']);
+    });
+});
+
+describe('the stop and target planned on a resting order', () => {
+    /** A venue that holds one resting order once something has been placed, and says nothing of its levels. */
+    function venueRestingAfterPlacing() {
+        let placed = false;
+        const { calls } = stubVenue({
+            workingOrders: () => Promise.resolve(placed ? [venueOrder({ dealId: 'order-1', orderLevel: 1.085 })] : []),
+            createOrder: () => { placed = true; return Promise.resolve(accepted({ dealId: 'order-1', status: 'OPEN' })); },
+        });
+        return { calls };
+    }
+
+    const place = async (c: CapitalController) => {
+        c.order({ side: 'buy', type: 'limit', limitPrice: 1.085, size: 1000, bracket: { stopLoss: 1.08, takeProfit: 1.1 } });
+        await settle();
+        c.refreshVisuals();
+        await settle();
+    };
+
+    const sink = () => {
+        const states: Array<{ orders: Array<Record<string, unknown>> }> = [];
+        return {
+            states,
+            handle: { setInput: (_k: string, v: string) => states.push(JSON.parse(v)), setInputs: (o: Record<string, string>) => { for (const v of Object.values(o)) states.push(JSON.parse(v)); } },
+        };
+    };
+
+    it('shows the levels it sent with the order, in the book and on the chart', async () => {
+        venueRestingAfterPlacing();
+        const c = new CapitalController({ epic: 'EURUSD', notify: noop });
+        const out = sink();
+        c.attachIndicator(out.handle as never);
+        await place(c);
+        expect(c.book().orders[0]).toMatchObject({ stopLoss: 1.08, takeProfit: 1.1 });
+        expect(out.states[out.states.length - 1]!.orders[0]).toMatchObject({ stopPrice: 1.08, targetPrice: 1.1, levelsMovable: true });
+    });
+
+    it('draws nothing for an order it did not place — the venue does not say what that one carries', async () => {
+        stubVenue({ workingOrders: () => Promise.resolve([venueOrder()]) });
+        const c = new CapitalController({ epic: 'EURUSD', notify: noop });
+        const out = sink();
+        c.attachIndicator(out.handle as never);
+        c.refreshVisuals();
+        await settle();
+        expect(c.book().orders[0]!.stopLoss ?? null).toBeNull();
+        expect(out.states[out.states.length - 1]!.orders[0]!.levelsMovable).toBeFalsy();
+        expect(() => c.protectOrder(c.orders()[0]!.id, { stopLoss: 1.08 })).toThrow(/not placed here/);
+    });
+
+    it('moves both levels with the entry, in one amend', async () => {
+        const { calls } = venueRestingAfterPlacing();
+        const c = new CapitalController({ epic: 'EURUSD', notify: noop });
+        await place(c);
+        c.moveOrder(c.orders()[0]!.id, 1.09);
+        await settle();
+        expect(calls.filter((x) => x.name === 'amendOrder').map((x) => x.arg)).toEqual([
+            { dealId: 'order-1', level: 1.09, stopLevel: 1.085, profitLevel: 1.105 },
+        ]);
+    });
+
+    it('sends the whole plan with the one level that was dragged, so the venue cannot read the rest as removed', async () => {
+        const { calls } = venueRestingAfterPlacing();
+        const c = new CapitalController({ epic: 'EURUSD', notify: noop });
+        await place(c);
+        c.protectOrder(c.orders()[0]!.id, { stopLoss: 1.082 });
+        await settle();
+        expect(calls.filter((x) => x.name === 'amendOrder').map((x) => x.arg)).toEqual([
+            { dealId: 'order-1', level: 1.085, stopLevel: 1.082, profitLevel: 1.1 },
+        ]);
+        // And the next drag starts from what was just set, not from what was first sent.
+        c.protectOrder(c.orders()[0]!.id, { takeProfit: 1.12 });
+        await settle();
+        const amends = calls.filter((x) => x.name === 'amendOrder');
+        expect(amends[amends.length - 1]!.arg).toEqual(
+            { dealId: 'order-1', level: 1.085, stopLevel: 1.082, profitLevel: 1.12 },
+        );
+    });
+
+    it('holds a level to its own side of the order, and sends nothing when it is not', async () => {
+        const { calls } = venueRestingAfterPlacing();
+        const c = new CapitalController({ epic: 'EURUSD', notify: noop });
+        await place(c);
+        expect(() => c.protectOrder(c.orders()[0]!.id, { stopLoss: 1.09 })).toThrow('A stop belongs on the losing side of the entry.');
+        expect(() => c.protectOrder(c.orders()[0]!.id, { takeProfit: 1.07 })).toThrow('A target belongs on the winning side of the entry.');
+        expect(calls.filter((x) => x.name === 'amendOrder')).toEqual([]);
+    });
+
+    it('refuses to take a level off a resting order rather than guess what the venue would do with its absence', async () => {
+        const { calls } = venueRestingAfterPlacing();
+        const c = new CapitalController({ epic: 'EURUSD', notify: noop });
+        await place(c);
+        expect(() => c.protectOrder(c.orders()[0]!.id, { stopLoss: null })).toThrow(/cannot be taken off/);
+        expect(calls.filter((x) => x.name === 'amendOrder')).toEqual([]);
+    });
+
+    it('keeps the plan when a refusal comes back — what is shown stays what is held', async () => {
+        let placed = false;
+        let amends = 0;
+        stubVenue({
+            workingOrders: () => Promise.resolve(placed ? [venueOrder({ dealId: 'order-1', orderLevel: 1.085 })] : []),
+            createOrder: () => { placed = true; return Promise.resolve(accepted({ dealId: 'order-1' })); },
+            amendOrder: () => { amends += 1; return Promise.resolve(refused('MARKET_CLOSED')); },
+        });
+        const c = new CapitalController({ epic: 'EURUSD', notify: noop });
+        await place(c);
+        c.protectOrder(c.orders()[0]!.id, { stopLoss: 1.082 });
+        await settle();
+        expect(amends).toBe(1);
+        expect(c.book().orders[0]).toMatchObject({ stopLoss: 1.08, takeProfit: 1.1 });
+    });
+
+    it('remembers the plan across a restart, under the account it was placed on', async () => {
+        const cells = new Map<string, string>();
+        (globalThis as unknown as { localStorage: unknown }).localStorage = {
+            getItem: (k: string) => cells.get(k) ?? null,
+            setItem: (k: string, v: string) => void cells.set(k, v),
+            removeItem: (k: string) => void cells.delete(k),
+        };
+        try {
+            venueRestingAfterPlacing();
+            const first = new CapitalController({ epic: 'EURUSD', notify: noop, accountKey: 'capital:demo' });
+            await place(first);
+            first.stop();
+            const second = new CapitalController({ epic: 'EURUSD', notify: noop, accountKey: 'capital:demo' });
+            second.refreshVisuals();
+            await settle();
+            expect(second.book().orders[0]).toMatchObject({ stopLoss: 1.08, takeProfit: 1.1 });
+            const other = new CapitalController({ epic: 'EURUSD', notify: noop, accountKey: 'capital:live' });
+            other.refreshVisuals();
+            await settle();
+            expect(other.book().orders[0]!.stopLoss ?? null).toBeNull();
+        } finally {
+            delete (globalThis as { localStorage?: unknown }).localStorage;
+        }
+    });
 });

@@ -12,6 +12,7 @@ import { STATE_INPUT } from '../replay/replayIndicator';
 import { venueBook, type TradeBook } from '../replay/tradeBook';
 import type { ControlledPosition, TradingController } from './TradingController';
 import { refusalMessage } from './venueRefusal';
+import { assertOrderLevel } from '../replay/replayLevels';
 import { chime } from './fillChime';
 
 /**
@@ -69,6 +70,14 @@ export interface CapitalControllerOptions {
     ownership?: MidoriBotCapitalOwnership;
     /** Persist a changed ownership set before the bot can forget what it opened. */
     onOwnershipChange?: (ownership: MidoriBotCapitalOwnership) => void;
+    /**
+     * The key the account is remembered under — `capital:demo` or `capital:live`.
+     *
+     * Where the stop and target planned on each resting order are kept, so they survive a
+     * restart: the venue's order list does not say what a resting order will carry. Absent, they
+     * live only as long as this instance.
+     */
+    accountKey?: string;
     /** No fill or close sound. For an account nobody is sitting at — a bot's. */
     silent?: boolean;
 }
@@ -148,7 +157,29 @@ export interface RestingOrder {
     size: number;
     /** `limit` or `stop`, in the app's own vocabulary. */
     kind: 'limit' | 'stop';
+    /**
+     * The stop and target it will carry when it fills — only for an order this app placed,
+     * because the venue's list does not say. `planned` is whether they are known at all: an
+     * order placed elsewhere has no figures here, which is not the same as having none.
+     */
+    stopLoss?: number | null;
+    takeProfit?: number | null;
+    planned?: boolean;
 }
+
+/** What this app sent with a resting order, remembered because the venue does not read it back. */
+interface PlannedLevels {
+    stop: number | null;
+    target: number | null;
+    /** When it was written down, so a plan for an order that never appeared is not kept for ever. */
+    at: number;
+}
+
+const PLAN_STORAGE_PREFIX = 'midorii-capital-order-plans:';
+const PLAN_KEEP_MS = 14 * 24 * 60 * 60_000;
+
+/** Eight decimals clears the dust a shifted price leaves behind. */
+const clean = (n: number): number => Number(n.toFixed(8));
 
 export class CapitalController implements TradingController {
     private readonly epic: string;
@@ -186,6 +217,10 @@ export class CapitalController implements TradingController {
      */
     private readonly trailDistances = new Map<string, number>();
     private dealing: CapitalDealing | null;
+    /** Plans by the order's deal id, and which of them the venue has listed at least once. */
+    private readonly plans = new Map<string, PlannedLevels>();
+    private readonly plansSeen = new Set<string>();
+    private readonly planKey: string | null;
 
     private live: LivePosition[] = [];
     /**
@@ -221,7 +256,12 @@ export class CapitalController implements TradingController {
     private indicator: VisualsSink | null = null;
     private timer: ReturnType<typeof setInterval> | null = null;
     /** One reconcile at a time — a slow answer must not overlap the next request. */
-    private reconciling = false;
+    private reading: Promise<boolean> | null = null;
+    /** A read asked for while one was already running — see {@link reconcile}. */
+    private rereadWanted = false;
+    /** Deals this app opened itself and has already said so about, so the read that finds
+     *  them does not announce a fill the press has just reported. */
+    private readonly openedHere = new Set<string>();
     /** Venue instructions still waiting for a confirmation and their following account
      *  read. A bot shutdown waits for these so an accepted deal id can be persisted. */
     private readonly pendingActions = new Set<Promise<void>>();
@@ -253,6 +293,41 @@ export class CapitalController implements TradingController {
         this.seenOwnedPositions = new Set(opts.ownership?.positionDealIds ?? []);
         this.seenOwnedOrders = new Set(opts.ownership?.workingOrderDealIds ?? []);
         this.onOwnershipChange = opts.onOwnershipChange ?? null;
+        this.planKey = opts.accountKey ? `${PLAN_STORAGE_PREFIX}${opts.accountKey}` : null;
+        this.loadPlans();
+    }
+
+    // ── What a resting order will carry ──────────────────────────────────
+
+    private loadPlans(): void {
+        if (!this.planKey) return;
+        try {
+            const raw = localStorage.getItem(this.planKey);
+            if (raw == null) return;
+            const rows = JSON.parse(raw) as Record<string, PlannedLevels>;
+            const now = Date.now();
+            for (const [dealId, plan] of Object.entries(rows)) {
+                if (now - plan.at < PLAN_KEEP_MS) this.plans.set(dealId, plan);
+            }
+        } catch (e) {
+            /* Not fatal, and not silent: the orders concerned simply show no plan and cannot be
+             * dragged, which is the honest state for an order whose plan is not known. */
+            console.error('[midorii] could not read the stops and targets planned on Capital.com orders', e);
+        }
+    }
+
+    private savePlans(): void {
+        if (!this.planKey) return;
+        try {
+            localStorage.setItem(this.planKey, JSON.stringify(Object.fromEntries(this.plans)));
+        } catch (e) {
+            console.error('[midorii] could not store the stops and targets planned on Capital.com orders', e);
+        }
+    }
+
+    private rememberPlan(dealId: string, stop: number | null, target: number | null): void {
+        this.plans.set(dealId, { stop, target, at: Date.now() });
+        this.savePlans();
     }
 
     /** The venue's rules for this instrument — sizes it will accept, and how far a stop may
@@ -437,7 +512,11 @@ export class CapitalController implements TradingController {
                 return window.midori.capital.openPosition(payload, this.revision);
             },
             what,
-            (confirmation) => { this.resolveCreatedDeal(confirmation, 'position'); created?.(confirmation); },
+            (confirmation) => {
+                if (confirmation.accepted && confirmation.dealId) this.openedHere.add(confirmation.dealId);
+                this.resolveCreatedDeal(confirmation, 'position');
+                created?.(confirmation);
+            },
             () => this.settleUnknownCreate(dispatched),
         );
     }
@@ -473,7 +552,14 @@ export class CapitalController implements TradingController {
                 return window.midori.capital.createOrder(payload, this.revision);
             },
             what,
-            (confirmation) => { this.resolveCreatedDeal(confirmation, 'order'); created?.(confirmation); },
+            (confirmation) => {
+                /* First, because `resolveCreatedDeal` can throw and the plan is true either way. */
+                if (confirmation.accepted && confirmation.dealId) {
+                    this.rememberPlan(confirmation.dealId, spec.bracket?.stopLoss ?? null, spec.bracket?.takeProfit ?? null);
+                }
+                this.resolveCreatedDeal(confirmation, 'order');
+                created?.(confirmation);
+            },
             () => this.settleUnknownCreate(dispatched),
         );
     }
@@ -490,9 +576,64 @@ export class CapitalController implements TradingController {
         const order = this.resting.find((o) => o.id === orderId);
         if (!order) throw new Error('That order is no longer working — it may have filled or been cancelled.');
         this.requireOpenMarket();
+        /* The plan travels with the entry, in the SAME amend. Its levels are prices, so an entry
+         * moved alone would leave them where they were and change the distances somebody
+         * planned; and stated together because what the venue does with a level an amend leaves
+         * out is not documented. An order whose plan is not known is moved as it always was. */
+        const plan = this.plans.get(order.dealId);
+        const shift = price - order.price;
+        const stop = plan?.stop != null ? clean(plan.stop + shift) : null;
+        const target = plan?.target != null ? clean(plan.target + shift) : null;
         this.submit(
-            () => window.midori.capital.amendOrder({ dealId: order.dealId, level: price }, this.revision),
+            () => window.midori.capital.amendOrder({
+                dealId: order.dealId,
+                level: price,
+                ...(stop != null ? { stopLevel: stop } : {}),
+                ...(target != null ? { profitLevel: target } : {}),
+            }, this.revision),
             'Moving the order',
+            (confirmation) => {
+                if (confirmation.accepted && plan) this.rememberPlan(order.dealId, stop, target);
+            },
+        );
+    }
+
+    /**
+     * Change the stop or target a resting order carries — what a drag on its planned line
+     * reaches.
+     *
+     * Only for an order this app placed: the venue's list does not say what a resting order
+     * carries, so for any other there is nothing to keep of the level that was NOT dragged, and
+     * an amend that names one level may or may not clear the other. Refused rather than risked.
+     * The whole plan goes in each amend for the same reason, and a level is never taken off here
+     * — what an absent one means to the venue is exactly what is not known.
+     */
+    protectOrder(orderId: number, levels: ProtectionLevels): void {
+        const order = this.resting.find((o) => o.id === orderId);
+        if (!order) throw new Error('That order is no longer working — it may have filled or been cancelled.');
+        const plan = this.plans.get(order.dealId);
+        if (!plan) {
+            throw new Error('This order was not placed here, so its stop and target cannot be changed from the chart.');
+        }
+        this.requireOpenMarket();
+        const stop = 'stopLoss' in levels ? levels.stopLoss ?? null : plan.stop;
+        const target = 'takeProfit' in levels ? levels.takeProfit ?? null : plan.target;
+        if ((stop == null && plan.stop != null) || (target == null && plan.target != null)) {
+            throw new Error('A stop or target cannot be taken off a resting order from here — cancel the order and place it again.');
+        }
+        if (stop != null) assertOrderLevel('stop', order.side, order.price, stop);
+        if (target != null) assertOrderLevel('target', order.side, order.price, target);
+        this.submit(
+            () => window.midori.capital.amendOrder({
+                dealId: order.dealId,
+                level: order.price,
+                ...(stop != null ? { stopLevel: stop } : {}),
+                ...(target != null ? { profitLevel: target } : {}),
+            }, this.revision),
+            'Moving the level',
+            (confirmation) => {
+                if (confirmation.accepted) this.rememberPlan(order.dealId, stop, target);
+            },
         );
     }
 
@@ -810,7 +951,20 @@ export class CapitalController implements TradingController {
             }),
             // A working order's level is amendable on this venue — see `moveOrder`.
             ordersMovable: true,
-            orders: this.resting.map((o) => ({ id: o.id, side: o.side, price: o.price, tag: o.kind })),
+            orders: this.resting.map((o) => {
+                const perPoint = this.pointValue();
+                const toward = o.side === 'buy' ? 1 : -1;
+                // Worth measured from where the ORDER waits: it has no fill yet.
+                const worth = (level: number): number | null => (
+                    perPoint == null ? null : (level - o.price) * toward * o.size * perPoint
+                );
+                return {
+                    id: o.id, side: o.side, price: o.price, tag: o.kind,
+                    ...(o.stopLoss != null ? { stopPrice: o.stopLoss, stopPnl: worth(o.stopLoss) } : {}),
+                    ...(o.takeProfit != null ? { targetPrice: o.takeProfit, targetPnl: worth(o.takeProfit) } : {}),
+                    ...(o.planned ? { levelsMovable: true } : {}),
+                };
+            }),
             fills: [],
             currency: this.accountCcy,
         };
@@ -823,7 +977,9 @@ export class CapitalController implements TradingController {
      *  read succeeded, so an unattended caller can refuse to arm on unknown state. */
     start(): Promise<boolean> {
         if (this.timer) return Promise.resolve(this.lastReadAt > 0 && !this.stale);
-        this.timer = setInterval(() => void this.reconcile(), RECONCILE_MS);
+        /* Only when nothing is being read: a slow answer is not a reason to queue another read
+         * behind it, which is what asking would do. */
+        this.timer = setInterval(() => { if (!this.reading) void this.reconcile(); }, RECONCILE_MS);
         return this.reconcile();
     }
 
@@ -842,9 +998,32 @@ export class CapitalController implements TradingController {
      * same account can be traded from a phone, and a position the chart does not draw is one
      * a person cannot see they are carrying.
      */
-    private async reconcile(): Promise<boolean> {
-        if (this.reconciling) return this.lastReadAt > 0 && !this.stale;
-        this.reconciling = true;
+    /**
+     * Read the venue, once at a time — and once MORE if something asked while it was running.
+     *
+     * The read in flight may have left before the change that prompted this call landed, so
+     * answering with "already reading" would show the state from just before an order and
+     * keep it there until the next beat. The asker is handed the running read, which now ends
+     * with one more, and so is answered with what that later read found.
+     */
+    private reconcile(): Promise<boolean> {
+        if (this.reading) {
+            this.rereadWanted = true;
+            return this.reading;
+        }
+        const run = (async (): Promise<boolean> => {
+            let ok: boolean;
+            do {
+                this.rereadWanted = false;
+                ok = await this.readVenue();
+            } while (this.rereadWanted);
+            return ok;
+        })().finally(() => { this.reading = null; });
+        this.reading = run;
+        return run;
+    }
+
+    private async readVenue(): Promise<boolean> {
         try {
             if (this.revision != null) await this.requireConnection();
             const [account, positions, working, market, preferences] = await Promise.all([
@@ -932,10 +1111,27 @@ export class CapitalController implements TradingController {
              * missing from a journal that only wrote down what it had asked for. */
             /* A deal id that was not there at the last read is a fill, wherever it came from.
              * The first read is the state of the account, not news. */
-            if (!firstRead && !this.silent && this.live.some((p) => !before.some((b) => b.dealId === p.dealId))) chime('fill');
+            if (!firstRead && !this.silent) {
+                const fresh = this.live.filter((p) => !before.some((b) => b.dealId === p.dealId));
+                if (fresh.length > 0) chime('fill');
+                for (const p of fresh) {
+                    // A deal this app just opened was reported by the press itself, with its fill price.
+                    if (this.openedHere.has(p.dealId)) continue;
+                    this.notify(`Filled — ${p.size > 0 ? 'long' : 'short'} ${Math.abs(p.size)} ${this.epic} at ${p.entryPrice}`, 'success');
+                }
+            }
             for (const gone of before) {
                 if (open.has(gone.dealId)) continue;
-                if (!this.silent) chime('close');
+                if (!this.silent) {
+                    chime('close');
+                    /* No result in it: the venue has not stated one, and an estimate in a toast
+                     * would be read as the figure. The journal settles the real one later. A close
+                     * this app asked for was reported with its fill when it was pressed. */
+                    if (!this.ownExits.has(gone.dealId)) {
+                        this.notify(`Closed ${gone.size > 0 ? 'long' : 'short'} ${Math.abs(gone.size)} ${this.epic}`, 'info');
+                    }
+                }
+                this.openedHere.delete(gone.dealId);
                 this.trailDistances.delete(gone.dealId);
                 this.record(gone);
                 if (this.ownership?.positions.delete(gone.dealId)) ownershipChanged = true;
@@ -960,6 +1156,21 @@ export class CapitalController implements TradingController {
                 .map((o) => this.toResting(o));
             const waiting = new Set(this.resting.map((o) => o.dealId));
             for (const dealId of waiting) this.seenOwnedOrders.add(dealId);
+            /* A plan is kept until its order has been seen on the venue's list and is then gone —
+             * filled, cancelled or expired. Not before: the first read after a placement often
+             * trails the confirmation, and a plan dropped then would be one the order never gets
+             * back. Read off the venue's WHOLE list, not the bot-filtered one above. */
+            const listed = new Set(working.map((o) => o.workingOrderData.dealId));
+            let planChanged = false;
+            for (const dealId of [...this.plans.keys()]) {
+                if (listed.has(dealId)) this.plansSeen.add(dealId);
+                else if (this.plansSeen.has(dealId)) {
+                    this.plans.delete(dealId);
+                    this.plansSeen.delete(dealId);
+                    planChanged = true;
+                }
+            }
+            if (planChanged) this.savePlans();
             for (const dealId of this.orderIds.keys()) if (!waiting.has(dealId)) this.orderIds.delete(dealId);
             /* The two endpoint reads are not atomic: a fill can disappear from the order
              * snapshot before its position appears. Keep the source id until a linked fill
@@ -988,8 +1199,6 @@ export class CapitalController implements TradingController {
             this.stale = true;
             this.onChange?.();
             return false;
-        } finally {
-            this.reconciling = false;
         }
     }
 
@@ -1068,6 +1277,7 @@ export class CapitalController implements TradingController {
             id = this.nextId++;
             this.orderIds.set(dealId, id);
         }
+        const plan = this.plans.get(dealId);
         return {
             id,
             dealId,
@@ -1075,6 +1285,9 @@ export class CapitalController implements TradingController {
             price: orderLevel,
             size: orderSize,
             kind: orderType === 'STOP' ? 'stop' : 'limit',
+            ...(plan?.stop != null ? { stopLoss: plan.stop } : {}),
+            ...(plan?.target != null ? { takeProfit: plan.target } : {}),
+            ...(plan ? { planned: true } : {}),
         };
     }
 

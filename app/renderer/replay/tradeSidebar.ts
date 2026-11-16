@@ -645,6 +645,15 @@ export interface TradeSidebarOptions {
      * than a stop four increments away on an instrument that moves in hundredths.
      */
     tick?(): number | null;
+    /**
+     * A warning to show above the button while the account cannot vouch for its figures, or
+     * null when it can. Read fresh on every repaint.
+     *
+     * Says so and nothing more: unlike a refusal it does not stop the press, because an
+     * account that has stopped answering may still take the order — and may not, which is
+     * exactly what the person needs to know before sending one.
+     */
+    stale?(): string | null;
     /** The sizes offered as one press. No row at all where this is not supplied. */
     quickSizes?(): readonly number[];
     /** Where an edited list of those sizes goes. Without it the row cannot be edited. */
@@ -1384,6 +1393,10 @@ export function mountTradeSidebar(host: HTMLElement, opts: TradeSidebarOptions):
     foot.className = 'midorii-side-foot';
     const why = doc.createElement('div');
     why.className = 'midorii-side-why';
+    // The same place and look as the reason above — a sentence about the account, not a block.
+    const staleNote = doc.createElement('div');
+    staleNote.className = 'midorii-side-why';
+    staleNote.dataset.kind = 'stale';
 
     const goBtn = doc.createElement('button');
     goBtn.className = 'midorii-side-go';
@@ -1409,7 +1422,7 @@ export function mountTradeSidebar(host: HTMLElement, opts: TradeSidebarOptions):
     flatten.onclick = () => opts.actions.flatten();
     quick.append(cancelAll, flatten);
 
-    foot.append(why, goBtn, quick);
+    foot.append(staleNote, why, goBtn, quick);
 
     // ── history ──────────────────────────────────────────────────────────
     const hist = doc.createElement('div');
@@ -1838,6 +1851,7 @@ export function mountTradeSidebar(host: HTMLElement, opts: TradeSidebarOptions):
             : `${formatSize(plan.size)} @ ${formatMoney(plan.reference)} ${draft.type.toUpperCase()}`;
         // The reason in full under the button, where the button cannot fit it.
         why.textContent = refusal ?? '';
+        staleNote.textContent = opts.stale?.() ?? '';
 
         const counts = opts.counts();
         cancelAll.disabled = counts.orders === 0;

@@ -1,4 +1,4 @@
-import { readLineId, readOrderLineId } from './replayIndicator';
+import { readLineId, readOrderLevelLineId, readOrderLineId } from './replayIndicator';
 import type { Vela } from '../../../src';
 import type { TradingController } from '../trading/TradingController';
 
@@ -46,6 +46,20 @@ export function levelAllowed(level: 'stop' | 'target', side: 'buy' | 'sell', ent
 }
 
 /**
+ * Refuses, in the words {@link levelAllowed} is explained in, a level on the wrong side of the
+ * price an order waits at.
+ *
+ * For an account answering a drag on a resting order's stop or target: the order has not filled,
+ * so its side and its own price stand in for a position's, and the rule is the same one.
+ */
+export function assertOrderLevel(level: 'stop' | 'target', side: 'buy' | 'sell', entryPrice: number, price: number): void {
+    if (levelAllowed(level, side, entryPrice, price)) return;
+    throw new Error(level === 'stop'
+        ? 'A stop belongs on the losing side of the entry.'
+        : 'A target belongs on the winning side of the entry.');
+}
+
+/**
  * Which level a drag off the entry just drew, from nothing but the side it landed on.
  *
  * The same rule as {@link levelAllowed}, read the other way round. Nobody pulling a line off a
@@ -69,6 +83,27 @@ export function wirePositionLevels(opts: LevelWiringOptions): () => void {
     const positionOf = (id: number) => controller.positions().find((p) => p.id === id) ?? null;
 
     const offMoved = chart.on('priceline:moved', ({ id, price }) => {
+        /* The stop or target planned on a resting order. Handed to the account, which knows the
+         * order's side and price and holds the level to them — a refusal comes back as a thrown
+         * sentence, and the redraw puts the line back where the account says it is. */
+        const orderLevel = readOrderLevelLineId(id);
+        if (orderLevel) {
+            if (!controller.protectOrder) {
+                notify('This account cannot change the stop or target of a resting order from the chart.', 'error');
+                controller.refreshVisuals();
+                return;
+            }
+            try {
+                controller.protectOrder(
+                    orderLevel.orderId,
+                    orderLevel.level === 'stop' ? { stopLoss: price } : { takeProfit: price },
+                );
+            } catch (e) {
+                notify(e instanceof Error ? e.message : String(e), 'error');
+                controller.refreshVisuals();
+            }
+            return;
+        }
         /* A resting order first: it is the same gesture as a stop and reaches the same kind of
          * answer, but it belongs to the working book rather than to a position, so there is no
          * losing side to hold it to — an order may wait wherever it was put. What the VENUE

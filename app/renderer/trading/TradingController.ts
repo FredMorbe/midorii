@@ -94,6 +94,16 @@ export interface TradingController {
      * be worse than one that was never draggable.
      */
     moveOrder?(orderId: number, price: number): void;
+    /**
+     * Change the stop or target a resting order will carry when it fills — what a drag on one
+     * of its planned lines reaches. Same meaning as {@link protect}: a level given replaces,
+     * one left out stays.
+     *
+     * Optional, and refusing by throwing, for the reason `moveOrder` is: an account that cannot
+     * honour the drag must not offer one, and an order it did not place itself may carry a plan
+     * it cannot read back, so it refuses that one rather than guess what to keep.
+     */
+    protectOrder?(orderId: number, levels: ProtectionLevels): void;
     /** Cancel one resting order — what the ✕ on its tag reaches. Optional for the same reason. */
     cancelOrder?(orderId: number): void;
     /** Redraw the chart from the account as it stands — after a refused edit, so what is

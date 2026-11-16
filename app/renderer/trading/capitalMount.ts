@@ -206,11 +206,13 @@ export function mountCapitalTrading(opts: CapitalMountOptions): CapitalMount {
         counts: () => ({ positions: controller.positions().length, orders: controller.orders().length }),
         actions: {
             order: (spec) => guarded(ws, () => { guardLimits(spec); controller.order(spec); }),
-            flatten: () => guarded(ws, () => {
-                for (const p of controller.positions()) controller.closeOne(p.id);
-            }),
+            flatten: () => guarded(ws, () => flattenAll(controller)),
             cancelAll: () => guarded(ws, () => controller.cancelAll()),
         },
+        // The same reading the band's note is made from — see the staleNote there.
+        stale: () => (controller.isStale()
+            ? 'The account is not answering — what is shown may be out of date.'
+            : null),
         risk: riskOf(opts.settings()),
         history: () => journalRows(journal),
         brackets: () => bracketsOf(opts.settings()),
@@ -308,9 +310,7 @@ export function mountCapitalTrading(opts: CapitalMountOptions): CapitalMount {
         cancelAll: () => guarded(ws, () => controller.cancelAll()),
         // One instruction per position: the venue has no "flatten" of its own, exactly as
         // the card's own Close all does it.
-        flatten: () => {
-            for (const position of controller.positions()) guarded(ws, () => controller.closeOne(position.id));
-        },
+        flatten: () => guarded(ws, () => flattenAll(controller)),
     });
     off.push(() => dock.el.remove());
 
@@ -356,9 +356,7 @@ export function mountCapitalTrading(opts: CapitalMountOptions): CapitalMount {
         actions: {
             buy: () => sidebar.submit('buy'),
             sell: () => sidebar.submit('sell'),
-            flatten: () => {
-                for (const position of controller.positions()) guarded(ws, () => controller.closeOne(position.id));
-            },
+            flatten: () => guarded(ws, () => flattenAll(controller)),
             cancelAll: () => guarded(ws, () => controller.cancelAll()),
             breakEven: () => guarded(ws, () => controller.breakEven()),
         },

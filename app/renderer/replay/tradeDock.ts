@@ -482,6 +482,9 @@ function orderRow(doc: Document, o: OrderRow, actions: DockActions): HTMLElement
         cell(doc, 'Type', o.type),
         cell(doc, 'Size', formatSize(o.size)),
         cell(doc, 'Price', o.price == null ? '—' : formatMoney(o.price)),
+        // The plan it will carry when it fills — only where it has one, so a bare order keeps its row.
+        ...(o.stopLoss != null ? [cell(doc, 'Stop', formatMoney(o.stopLoss))] : []),
+        ...(o.takeProfit != null ? [cell(doc, 'Target', formatMoney(o.takeProfit))] : []),
         cell(doc, 'Tag', o.tag ?? '—', 'muted'),
     );
 

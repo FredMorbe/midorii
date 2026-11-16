@@ -63,6 +63,22 @@ export interface ReplayVisualState {
         /** Units waiting. Optional: an older payload has none, and the tag then says only
          *  what kind of order it is, which is what it always said. */
         size?: number;
+        /**
+         * The stop and target the order will carry when it fills, and what each would be worth.
+         *
+         * Drawn as dashed lines of their own — an order that has not happened has no zone, and
+         * these are a plan rather than a position's levels. Absent on an order with none.
+         */
+        stopPrice?: number | null;
+        targetPrice?: number | null;
+        stopPnl?: number | null;
+        targetPnl?: number | null;
+        /**
+         * Whether those two lines may be dragged. Per order, not per account: a venue that can
+         * change a plan only for the orders it placed itself must not offer a handle on the
+         * others, because a handle that springs back is worse than none.
+         */
+        levelsMovable?: boolean;
     }>;
     /**
      * Every order that has actually filled, in execution order.
@@ -102,6 +118,18 @@ export function readLineId(id: string): { positionId: number; level: 'entry' | '
 export function readOrderLineId(id: string): number | null {
     const m = /^ord_(\d+)_lvl$/.exec(id);
     return m ? Number(m[1]) : null;
+}
+
+/* The planned stop and target of a resting order. Their own addresses, neither a position's
+ * (`pos_…`) nor the order's entry line (`ord_…_lvl`), so a drag on one is never read as a drag
+ * on another. */
+export const orderStopLineId = (orderId: number): string => `ord_${orderId}_sl`;
+export const orderTargetLineId = (orderId: number): string => `ord_${orderId}_tp`;
+
+/** `ord_12_sl` → which order and which level. Null for anything that is not one. */
+export function readOrderLevelLineId(id: string): { orderId: number; level: 'stop' | 'target' } | null {
+    const m = /^ord_(\d+)_(sl|tp)$/.exec(id);
+    return m ? { orderId: Number(m[1]), level: m[2] === 'sl' ? 'stop' : 'target' } : null;
 }
 
 /* A ticket's preview has one of each level at most, so its ids are fixed — and unlike a
@@ -273,6 +301,24 @@ export function buildReplayOutput(state: ReplayVisualState, nowTime: number, sty
             title: [o.tag ?? o.side, o.size != null ? formatSize(o.size) : null].filter(Boolean).join('  '),
             tagStyle: 'bracket', axisTag: true, draggable: state.ordersMovable === true, action: 'close',
         });
+        /* What the order will protect itself with, once it fills. Dashed and without a zone: it
+         * is a plan, and the shaded area of a position says a trade is on. */
+        if (o.stopPrice != null) {
+            priceLines.push({
+                id: orderStopLineId(o.id), paneId: 'price', price: o.stopPrice, color: style.stopColor,
+                lineStyle: 'dashed', width: style.lineWidth,
+                title: `SL  ${money(o.stopPnl ?? null, mark)}`, axisTag: true,
+                draggable: o.levelsMovable === true, tagStyle: 'bracket',
+            });
+        }
+        if (o.targetPrice != null) {
+            priceLines.push({
+                id: orderTargetLineId(o.id), paneId: 'price', price: o.targetPrice, color: style.targetColor,
+                lineStyle: 'dashed', width: style.lineWidth,
+                title: `TP  ${money(o.targetPnl ?? null, mark)}`, axisTag: true,
+                draggable: o.levelsMovable === true, tagStyle: 'bracket',
+            });
+        }
     }
 
     /* Every fill the account has ever made, not just the open trade's: the marks are the record

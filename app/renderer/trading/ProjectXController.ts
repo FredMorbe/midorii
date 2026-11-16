@@ -51,6 +51,14 @@ export interface ProjectXControllerOptions {
     notify: ProjectXNotify;
     /** Which account this is wired to, for anything that has to SAY so. */
     accountName?: string;
+    /**
+     * The key the account is remembered under — `projectx:1234`.
+     *
+     * Where this controller keeps the ids of the entries it placed, so a restart, an account
+     * switch or a market switch (each builds a new controller) does not turn the person's own
+     * pending order into an orphan. Absent, the ids live only as long as this instance.
+     */
+    accountKey?: string;
     /** Whether the account is a funded one. Never inferred: the gateway reports evaluation
      *  and funded accounts alike as simulated, so only the person connecting knows. */
     live?: boolean;
@@ -66,9 +74,17 @@ const ORDER_SIDE = { buy: 0, sell: 1 } as const;
 interface ProjectXPosition extends ControlledPosition {
     contractId: string;
     openedAt: number;
-    /** The resting orders currently protecting it, if any. */
+    /**
+     * The resting orders currently protecting it, if any.
+     *
+     * Several of a kind where the position was added to with brackets: each bracketed entry
+     * brings a stop and a target of its own. `stopOrderId` and `targetOrderId` are the first of
+     * each, for the readers that only ever needed one.
+     */
     stopOrderId: number | null;
     targetOrderId: number | null;
+    stopOrderIds: number[];
+    targetOrderIds: number[];
     stopLoss: number | null;
     takeProfit: number | null;
     /** The stop is a trailing stop order rather than a fixed one. */
@@ -126,6 +142,11 @@ const NUDGE_MS = 120;
  */
 const HISTORY_MS = 60_000;
 
+/** Where an account's own pending entries are remembered — see {@link ProjectXControllerOptions.accountKey}. */
+const WORKING_STORAGE_PREFIX = 'midorii-projectx-working:';
+/** And the bracket each of them was sent with, in ticks — see {@link ProjectXController.levelsOf}. */
+const BRACKET_STORAGE_PREFIX = 'midorii-projectx-brackets:';
+
 export class ProjectXController implements TradingController {
     readonly ticker: string;
     readonly contractId: string;
@@ -144,9 +165,29 @@ export class ProjectXController implements TradingController {
      * over from a position that has closed: on a flat contract the two are the same object —
      * a limit or a stop, waiting. {@link sweepOrphans} cancels the second and must never
      * cancel the first. Pruned on every read, so an entry that fills or is cancelled stops
-     * being remembered.
+     * being remembered. Kept across controllers under {@link storageKey}.
      */
     private readonly working = new Set<number>();
+    private readonly storageKey: string | null;
+    /**
+     * The record of {@link working} could not be read or written, so it cannot be trusted to
+     * be complete. While it is, a limit or stop on a flat contract is NOT assumed to be a
+     * leftover: cancelling the person's own pending entry is the failure this record exists to
+     * prevent, and an unreadable record is exactly when it would happen. Cleared by the next
+     * write that lands.
+     */
+    private sweepSuspended = false;
+    private sweepSuspendedSaid = false;
+    /**
+     * What each entry in {@link working} was sent with, as ticks from where it waits.
+     *
+     * The gateway's list of open orders states no bracket, and a bracket is relative to the
+     * fill, so the ticks this app sent are the only record of the plan — and being relative is
+     * what lets the plan follow an entry that is dragged. Kept beside the ids and for the same
+     * reason: a restart builds a new controller.
+     */
+    private readonly brackets = new Map<number, { stop: number | null; target: number | null }>();
+    private readonly bracketKey: string | null;
     private balance = 0;
     private lastPrice = 0;
     private lastBid = 0;
@@ -183,6 +224,92 @@ export class ProjectXController implements TradingController {
         this.accountName = opts.accountName ?? 'ProjectX';
         this.notify = opts.notify;
         this.onChange = opts.onChange ?? null;
+        this.storageKey = opts.accountKey ? `${WORKING_STORAGE_PREFIX}${opts.accountKey}` : null;
+        this.bracketKey = opts.accountKey ? `${BRACKET_STORAGE_PREFIX}${opts.accountKey}` : null;
+        this.loadWorking();
+        this.loadBrackets();
+    }
+
+    // ── Entries this app placed ──────────────────────────────────────────
+
+    private loadWorking(): void {
+        if (!this.storageKey) return;
+        try {
+            const raw = localStorage.getItem(this.storageKey);
+            if (raw == null) return;
+            const ids: unknown = JSON.parse(raw);
+            if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'number' && Number.isFinite(id))) {
+                throw new Error('the stored list of entries is not a list of order ids');
+            }
+            for (const id of ids as number[]) this.working.add(id);
+        } catch (e) {
+            console.error('[midorii] could not read the ProjectX entries this app placed', e);
+            this.sweepSuspended = true;
+        }
+    }
+
+    private saveWorking(): void {
+        if (!this.storageKey) return;
+        try {
+            localStorage.setItem(this.storageKey, JSON.stringify([...this.working]));
+            this.sweepSuspended = false;
+        } catch (e) {
+            console.error('[midorii] could not store the ProjectX entries this app placed', e);
+            this.sweepSuspended = true;
+        }
+    }
+
+    /** An entry this app has just placed, which {@link sweepOrphans} must never touch. */
+    private remember(orderId: number, bracket?: { stop: number | null; target: number | null }): void {
+        if (bracket && (bracket.stop != null || bracket.target != null)) {
+            this.brackets.set(orderId, bracket);
+            this.saveBrackets();
+        }
+        if (this.working.has(orderId)) return;
+        this.working.add(orderId);
+        this.saveWorking();
+    }
+
+    private loadBrackets(): void {
+        if (!this.bracketKey) return;
+        try {
+            const raw = localStorage.getItem(this.bracketKey);
+            if (raw == null) return;
+            const rows = JSON.parse(raw) as Record<string, { stop: number | null; target: number | null }>;
+            for (const [id, ticks] of Object.entries(rows)) this.brackets.set(Number(id), ticks);
+        } catch (e) {
+            /* Not fatal: the entries concerned show no plan. The sweep is not touched — it keeps
+             * its own record, and this one only says what to draw. */
+            console.error('[midorii] could not read the brackets planned on ProjectX entries', e);
+        }
+    }
+
+    private saveBrackets(): void {
+        if (!this.bracketKey) return;
+        try {
+            localStorage.setItem(this.bracketKey, JSON.stringify(Object.fromEntries(this.brackets)));
+        } catch (e) {
+            console.error('[midorii] could not store the brackets planned on ProjectX entries', e);
+        }
+    }
+
+    /**
+     * The stop and target a resting entry will carry when it fills, as prices.
+     *
+     * Worked out from the ticks it was sent with and where the entry waits NOW, so dragging the
+     * entry moves them with it. Null for an entry this app did not place — the gateway does not
+     * say what one carries, and nothing is drawn for what is not known. Shown, never dragged:
+     * the gateway cannot change a bracket on an order that is resting.
+     */
+    private levelsOf(o: GatewayOrder): { stopLoss: number | null; takeProfit: number | null } | null {
+        const ticks = this.brackets.get(o.id);
+        const price = o.type === ORDER_TYPE.stop ? o.stopPrice : o.limitPrice;
+        if (!ticks || price == null) return null;
+        const toward = o.side === ORDER_SIDE.buy ? 1 : -1;
+        const away = (n: number | null, direction: 1 | -1): number | null => (
+            n == null ? null : this.onTick(price + direction * toward * n * this.dealing.tickSize)
+        );
+        return { stopLoss: away(ticks.stop, -1), takeProfit: away(ticks.target, 1) };
     }
 
     // ── TradingController ────────────────────────────────────────────────
@@ -235,16 +362,21 @@ export class ProjectXController implements TradingController {
 
     book(): TradeBook {
         const rows = this.workingOrders()
-            .map((o) => ({
-                id: o.id,
-                side: o.side === ORDER_SIDE.sell ? ('sell' as const) : ('buy' as const),
-                price: o.type === ORDER_TYPE.stop ? o.stopPrice : o.limitPrice,
-                size: o.size,
-                kind: o.type === ORDER_TYPE.stop ? ('stop' as const) : ('limit' as const),
-            }))
+            .map((o) => {
+                const levels = this.levelsOf(o);
+                return {
+                    id: o.id,
+                    side: o.side === ORDER_SIDE.sell ? ('sell' as const) : ('buy' as const),
+                    price: o.type === ORDER_TYPE.stop ? o.stopPrice : o.limitPrice,
+                    size: o.size,
+                    kind: o.type === ORDER_TYPE.stop ? ('stop' as const) : ('limit' as const),
+                    stopLoss: levels?.stopLoss ?? null,
+                    takeProfit: levels?.takeProfit ?? null,
+                };
+            })
             // An order the venue states no price for has no row to sit on; a zero would be a
             // price nobody asked for, printed where a real one belongs.
-            .filter((o): o is { id: number; side: 'buy' | 'sell'; price: number; size: number; kind: 'limit' | 'stop' } => o.price != null);
+            .filter((o): o is typeof o & { price: number } => o.price != null);
         return venueBook(this.open, rows, (p) => p.unrealized, (p) => this.breakEvenRefusal(p.id));
     }
 
@@ -324,13 +456,17 @@ export class ProjectXController implements TradingController {
             size,
             ...(priced.limitPrice != null ? { limitPrice: priced.limitPrice } : {}),
             ...(priced.stopPrice != null ? { stopPrice: priced.stopPrice } : {}),
-            ...(spec.tag != null ? { customTag: spec.tag } : {}),
+            /* No `customTag`, though the spec carries a tag: the gateway requires it to be unique
+             * across the account, and every manual order here shares one — the second order of a
+             * session would be the one refused. */
             ...brackets,
         }), `${spec.side} ${size} ${this.ticker}`, (result) => {
             /* A resting entry is remembered by id, because that is the only thing separating it
              * from a leftover protective leg once it is sitting on a flat contract — see
              * {@link sweepOrphans}. A market order rests for nobody and is not recorded. */
-            if (type !== 'market' && result.orderId != null) this.working.add(result.orderId);
+            if (type !== 'market' && result.orderId != null) {
+                this.remember(result.orderId, { stop: brackets.stopLossTicks ?? null, target: brackets.takeProfitTicks ?? null });
+            }
         }).catch(() => { /* send has already put the venue's refusal in front of the person */ });
     }
 
@@ -408,7 +544,10 @@ export class ProjectXController implements TradingController {
     moveOrder(orderId: number, price: number): void {
         const order = this.resting.find((o) => o.id === orderId);
         if (!order) throw new Error('That order is no longer working — it may have filled or been cancelled.');
-        const patch = order.type === ORDER_TYPE.stop ? { stopPrice: price } : { limitPrice: price };
+        /* On the tick grid, like every other price that comes off the chart: the pointer lands on
+         * whatever the pixel stands for, and the gateway refuses a price off its increment. */
+        const level = this.onTick(price);
+        const patch = order.type === ORDER_TYPE.stop ? { stopPrice: level } : { limitPrice: level };
         void this.send(window.midori.projectx.modifyOrder(orderId, patch), 'move the order');
     }
 
@@ -418,13 +557,16 @@ export class ProjectXController implements TradingController {
     }
 
     /**
-     * Cancel every resting order on this contract.
+     * Cancel every order waiting to get IN on this contract.
      *
-     * Including the protective ones, deliberately: this is the "clear the decks" gesture, and
-     * a stop that survived it would be a stop nobody expects to still be there.
+     * Not the protective ones. The stop and target of an open position are drawn as its levels,
+     * not listed as orders (see {@link orders}), so a person pressing "cancel orders" does not
+     * expect their stop to go with them — and a position left naked by it is the worse surprise.
+     * The Capital.com account behaves the same way. Closing a position is what removes its
+     * protection, through {@link sweepOrphans}.
      */
     cancelAll(): void {
-        const ids = this.resting.map((o) => o.id);
+        const ids = this.workingOrders().map((o) => o.id);
         if (!ids.length) return;
         void this.send(
             Promise.all(ids.map((id) => window.midori.projectx.cancelOrder(id))),
@@ -472,19 +614,49 @@ export class ProjectXController implements TradingController {
     private async resizeGuards(): Promise<void> {
         for (const position of this.open) {
             const want = Math.abs(position.size);
-            for (const id of [position.stopOrderId, position.targetOrderId]) {
-                if (id == null) continue;
-                const order = this.resting.find((o) => o.id === id);
-                if (!order || order.size === want) continue;
+            for (const kind of ['stopOrderIds', 'targetOrderIds'] as const) {
+                const legs = position[kind]
+                    .map((id) => this.resting.find((o) => o.id === id))
+                    .filter((o): o is GatewayOrder => o != null);
+                if (!legs.length) continue;
+                const total = legs.reduce((sum, o) => sum + o.size, 0);
+                if (total === want) continue;
+                /* The legs of one kind are corrected as a group, by their total: a bracketed
+                 * add-on brings a leg of its own, and each of them sized for the whole position
+                 * would close it twice over. Too much is taken off the newest leg first and too
+                 * little is added to the oldest, so the sum is never above the position, not even
+                 * for the moment between two instructions. */
                 try {
-                    await window.midori.projectx.modifyOrder(id, { size: want });
-                    /* Locally too, so the next round does not ask again while the read that
-                     * would have confirmed it is still in flight. */
-                    order.size = want;
+                    if (total > want) {
+                        let excess = total - want;
+                        for (const leg of [...legs].reverse()) {
+                            if (excess <= 0) break;
+                            if (leg.size <= excess) {
+                                await window.midori.projectx.cancelOrder(leg.id);
+                                excess -= leg.size;
+                                this.resting = this.resting.filter((o) => o !== leg);
+                                position[kind] = position[kind].filter((id) => id !== leg.id);
+                            } else {
+                                const size = leg.size - excess;
+                                await window.midori.projectx.modifyOrder(leg.id, { size });
+                                /* Locally too, so the next round does not ask again while the read
+                                 * that would have confirmed it is still in flight. */
+                                leg.size = size;
+                                excess = 0;
+                            }
+                        }
+                    } else {
+                        const first = legs[0]!;
+                        const size = first.size + (want - total);
+                        await window.midori.projectx.modifyOrder(first.id, { size });
+                        first.size = size;
+                    }
                 } catch (e) {
+                    const what = legs.length === 1
+                        ? `A ${this.ticker} protective order is still sized for ${legs[0]!.size} against a position of ${want}`
+                        : `The ${this.ticker} protective orders still add up to ${total} against a position of ${want}`;
                     this.notify(
-                        `A ${this.ticker} protective order is still sized for ${order.size} against a position of ${want}, `
-                        + `and could not be corrected — check it on the platform. ${e instanceof Error ? e.message : String(e)}`,
+                        `${what}, and could not be corrected — check it on the platform. ${e instanceof Error ? e.message : String(e)}`,
                         'error',
                     );
                 }
@@ -541,7 +713,7 @@ export class ProjectXController implements TradingController {
     }
 
     private async flip(position: ProjectXPosition): Promise<void> {
-        const guards = [position.stopOrderId, position.targetOrderId].filter((id): id is number => id != null);
+        const guards = [...position.stopOrderIds, ...position.targetOrderIds];
         try {
             await Promise.all(guards.map((id) => window.midori.projectx.cancelOrder(id)));
         } catch (e) {
@@ -595,14 +767,18 @@ export class ProjectXController implements TradingController {
         stop: { type: 'stop'; stopPrice: number } | { type: 'trailingStop'; trailPrice: number },
         what: string,
     ): Promise<void> {
-        const previous = position.stopOrderId;
+        const previous = [...position.stopOrderIds];
         await this.send(window.midori.projectx.placeOrder({
             contractId: position.contractId,
             side: position.size > 0 ? 'sell' : 'buy',
             size: Math.abs(position.size),
             ...stop,
         }), what);
-        if (previous != null) await this.send(window.midori.projectx.cancelOrder(previous), 'remove the previous stop');
+        /* Every stop the position had, not only the first: the new one covers all of it, and a
+         * leg left behind would sell a second time on top of it. */
+        if (previous.length) {
+            await this.send(Promise.all(previous.map((id) => window.midori.projectx.cancelOrder(id))), 'remove the previous stop');
+        }
     }
 
     refreshVisuals(): void {
@@ -816,8 +992,8 @@ export class ProjectXController implements TradingController {
     private workingOrders(): GatewayOrder[] {
         const guards = new Set<number>();
         for (const p of this.open) {
-            if (p.stopOrderId != null) guards.add(p.stopOrderId);
-            if (p.targetOrderId != null) guards.add(p.targetOrderId);
+            for (const id of p.stopOrderIds) guards.add(id);
+            for (const id of p.targetOrderIds) guards.add(id);
         }
         return this.resting.filter((o) => !guards.has(o.id));
     }
@@ -864,11 +1040,17 @@ export class ProjectXController implements TradingController {
         closingSide: 'buy' | 'sell',
         size: number,
     ): Promise<void> {
-        const existingId = which === 'stop' ? position.stopOrderId : position.targetOrderId;
+        /* Every leg of the kind, taken before the first instruction: each one is followed by a
+         * read that rebuilds `position`, and a level that reached only some of its legs would
+         * leave the others working at the old price. */
+        const existing = [...(which === 'stop' ? position.stopOrderIds : position.targetOrderIds)];
 
         if (price == null) {
-            if (existingId == null) return;
-            await this.send(window.midori.projectx.cancelOrder(existingId), `remove the ${which}`);
+            if (!existing.length) return;
+            await this.send(
+                Promise.all(existing.map((id) => window.midori.projectx.cancelOrder(id))),
+                `remove the ${which}`,
+            );
             return;
         }
 
@@ -876,15 +1058,15 @@ export class ProjectXController implements TradingController {
 
         /* A level set on a trailing stop fixes it there. The trail cannot be modified into a
          * plain stop, so it is replaced — new one first, for the reason given above. */
-        if (which === 'stop' && existingId != null && position.trailing) {
+        if (which === 'stop' && existing.length && position.trailing) {
             await this.replaceStop(position, { type: 'stop', stopPrice: level }, 'set the stop');
             return;
         }
 
-        if (existingId != null) {
+        if (existing.length) {
             // Moved, not replaced: no window in which the position is unprotected.
             await this.send(
-                window.midori.projectx.modifyOrder(existingId, which === 'stop' ? { stopPrice: level } : { limitPrice: level }),
+                Promise.all(existing.map((id) => window.midori.projectx.modifyOrder(id, which === 'stop' ? { stopPrice: level } : { limitPrice: level }))),
                 `move the ${which}`,
             );
             return;
@@ -952,7 +1134,20 @@ export class ProjectXController implements TradingController {
              * that went on remembering it would spare a protective leg that later took the
              * same id. Pruned against what the venue actually holds, every read. */
             const alive = new Set(orders.map((o) => o.id));
-            for (const id of this.working) if (!alive.has(id)) this.working.delete(id);
+            let pruned = false;
+            for (const id of this.working) {
+                if (alive.has(id)) continue;
+                this.working.delete(id);
+                pruned = true;
+            }
+            if (pruned) this.saveWorking();
+            let bracketsPruned = false;
+            for (const id of [...this.brackets.keys()]) {
+                if (alive.has(id)) continue;
+                this.brackets.delete(id);
+                bracketsPruned = true;
+            }
+            if (bracketsPruned) this.saveBrackets();
             this.open = mine.map((p) => this.toPosition(p));
             this.recomputeUnrealized();
             this.lastReadAt = Date.now();
@@ -1009,6 +1204,19 @@ export class ProjectXController implements TradingController {
             && (o.type === ORDER_TYPE.stop || o.type === ORDER_TYPE.trailingStop || o.type === ORDER_TYPE.limit)
         ));
         if (!orphans.length) return;
+        if (this.sweepSuspended) {
+            /* Said once, not on every read: the sweep is what removes a stop left working against
+             * a closed position, and the person has to know it is not running. */
+            if (!this.sweepSuspendedSaid) {
+                this.sweepSuspendedSaid = true;
+                this.notify(
+                    `The record of the ${this.ticker} entries this app placed could not be read, so leftover `
+                    + 'stops and targets are not being cleaned up automatically. Check the open orders on the platform.',
+                    'error',
+                );
+            }
+            return;
+        }
         for (const order of orphans) {
             try {
                 await window.midori.projectx.cancelOrder(order.id);
@@ -1035,8 +1243,10 @@ export class ProjectXController implements TradingController {
         const guards = this.resting.filter((o) => (
             o.contractId === raw.contractId && o.side === closing && !this.working.has(o.id)
         ));
-        const stop = guards.find((o) => o.type === ORDER_TYPE.stop || o.type === ORDER_TYPE.trailingStop) ?? null;
-        const target = guards.find((o) => o.type === ORDER_TYPE.limit) ?? null;
+        const stops = guards.filter((o) => o.type === ORDER_TYPE.stop || o.type === ORDER_TYPE.trailingStop);
+        const targets = guards.filter((o) => o.type === ORDER_TYPE.limit);
+        const stop = stops[0] ?? null;
+        const target = targets[0] ?? null;
         return {
             id: raw.id,
             size: signed,
@@ -1045,6 +1255,8 @@ export class ProjectXController implements TradingController {
             openedAt: Date.parse(raw.creationTimestamp),
             stopOrderId: stop?.id ?? null,
             targetOrderId: target?.id ?? null,
+            stopOrderIds: stops.map((o) => o.id),
+            targetOrderIds: targets.map((o) => o.id),
             stopLoss: stop?.stopPrice ?? null,
             takeProfit: target?.limitPrice ?? null,
             trailing: stop?.type === ORDER_TYPE.trailingStop,
@@ -1115,18 +1327,30 @@ export class ProjectXController implements TradingController {
                 };
             }),
             orders: this.workingOrders()
-                .map((o) => ({
-                    id: o.id,
-                    side: o.side === ORDER_SIDE.sell ? ('sell' as const) : ('buy' as const),
-                    price: o.type === ORDER_TYPE.stop ? o.stopPrice : o.limitPrice,
-                    size: o.size,
-                    /* What the line is TITLED on the chart — the kind of order, the way the
-                     * Capital.com account labels its own resting orders. The side alone is
-                     * what the indicator falls back to, and "buy" on a line already drawn in
-                     * the buy colour says nothing the line has not said. */
-                    tag: o.type === ORDER_TYPE.stop ? 'stop' : 'limit',
-                }))
-                .filter((o): o is { id: number; side: 'buy' | 'sell'; price: number; size: number; tag: string } => o.price != null),
+                .map((o) => {
+                    const levels = this.levelsOf(o);
+                    const price = o.type === ORDER_TYPE.stop ? o.stopPrice : o.limitPrice;
+                    const toward = o.side === ORDER_SIDE.sell ? -1 : 1;
+                    // Worth measured from where the entry waits, in ticks of money, as a position's are.
+                    const worth = (level: number | null): number | null => (
+                        level == null || price == null ? null : (((level - price) * toward) / tickSize) * tickValue * o.size
+                    );
+                    return {
+                        id: o.id,
+                        side: o.side === ORDER_SIDE.sell ? ('sell' as const) : ('buy' as const),
+                        price,
+                        size: o.size,
+                        /* What the line is TITLED on the chart — the kind of order, the way the
+                         * Capital.com account labels its own resting orders. The side alone is
+                         * what the indicator falls back to, and "buy" on a line already drawn in
+                         * the buy colour says nothing the line has not said. */
+                        tag: o.type === ORDER_TYPE.stop ? 'stop' : 'limit',
+                        /* Drawn, not draggable: no `levelsMovable`. */
+                        ...(levels?.stopLoss != null ? { stopPrice: levels.stopLoss, stopPnl: worth(levels.stopLoss) } : {}),
+                        ...(levels?.takeProfit != null ? { targetPrice: levels.takeProfit, targetPnl: worth(levels.takeProfit) } : {}),
+                    };
+                })
+                .filter((o): o is typeof o & { price: number } => o.price != null),
             // A resting order here is an ordinary order and `moveOrder` changes it in place.
             ordersMovable: true,
             // The gateway reports what the account HOLDS, not the prints that made it.

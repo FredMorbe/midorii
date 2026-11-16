@@ -231,6 +231,19 @@ Vela's — the charting library Midorii is built on and forked from.
   settings load or save. Switching bots ignores late replies from the previous form, and a
   strategy whose saved settings cannot load keeps its own defaults with a visible error.
 
+- **Capital.com tells you what filled and what closed.** A pending order that fills, or a stop or
+  target that closes a position, now shows a message as well as the sound.
+
+- **A warning above the order button when the account stops answering.** The ticket on a ProjectX
+  or Capital.com account says that what it shows may be out of date. The order can still be sent.
+
+- **See and adjust the stop and target of a pending order.** A resting order now shows the stop
+  and target it will carry as dashed lines on the chart, with what each would be worth, and as
+  Stop and Target in the order list. On the paper account and on Capital.com orders placed from
+  Midorii you can drag either line, and dragging the entry takes both along at the same distance.
+  On ProjectX the lines are shown and follow the entry, but the gateway cannot change a bracket
+  on a waiting order, so to change one you cancel the order and place it again.
+
 - **Reloading bot history preserves usable data on failure.** Incomplete history responses
   leave the current bars and price intact. A reload cancelled by Stop cannot later report an
   error against the stopped bot.
@@ -287,8 +300,20 @@ Vela's — the charting library Midorii is built on and forked from.
   later, or the new **Discard session** button (press twice) now returns you to the Replay tab, which
   offers a new session or one to pick up again, instead of showing the old one until the app was
   restarted.
+- **Flatten also cancels your pending orders on ProjectX and Capital.com.** Until now it closed
+  the open position and left a waiting entry in place, which could fill after you believed you
+  were out.
+
 
 - **Bot controls stay responsive during live updates.** Stop, the Live and Settings tabs,
+- **A pending order on a ProjectX account survives a restart, and Cancel orders keeps your
+  stops.** A limit or stop entry you had placed was cancelled as a leftover when the app was
+  restarted or the market changed. **Cancel orders** now cancels only the orders waiting to get
+  in and leaves the stop and target of an open position standing, as it does on Capital.com. A
+  pending order dragged on the chart lands on a tradable price instead of being refused, and a
+  position built up with several protected orders keeps every stop and target at the size of the
+  position instead of selling more than it holds.
+
   and bot selection keep accepting clicks while market prices update. Switching bots keeps
   the controls tied to the selected bot.
 

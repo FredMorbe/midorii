@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectXController } from '../app/renderer/trading/ProjectXController';
+import { flattenAll } from '../app/renderer/trading/propBand';
 
 const CONTRACT = 'CON.F.US.ENQ.U26';
 const DEALING = { contractId: CONTRACT, tickSize: 0.25, tickValue: 5, minSize: 1, sizeStep: 1 };
@@ -990,5 +991,371 @@ describe('ProjectX trailing stop', () => {
         c.mark(29_010);
         expect(() => c.setTrailing(0.1, 6124)).toThrow(/at least one tick/);
         c.stop();
+    });
+});
+
+describe('ProjectX order payload', () => {
+    /* The gateway requires a customTag to be unique across the account, and every order from
+     * the ticket, the quick panel and a drawn block carries the same one ('manual'). Sent, the
+     * second order of a session is the one that would be refused. */
+    it('does not send the order tag as a customTag', async () => {
+        const api = bridge();
+        const { c } = await controllerWith(api);
+        c.order({ side: 'buy', size: 1, type: 'market', tag: 'manual' });
+        await vi.waitFor(() => expect(api.placeOrder).toHaveBeenCalled());
+        expect((api.placeOrder.mock.calls as unknown as unknown[][])[0]![0]).not.toHaveProperty('customTag');
+        c.stop();
+    });
+});
+
+describe('ProjectX moving a resting order', () => {
+    it('puts a dragged limit on the tick grid, as a dragged stop level is', async () => {
+        const api = bridge({
+            positions: vi.fn(async () => [position({ type: 1, size: 2 })]),
+            openOrders: vi.fn(async () => [order({ id: 77, type: 1, side: 0, limitPrice: 28_800, stopPrice: null })]),
+        });
+        const { c } = await controllerWith(api);
+        c.moveOrder(77, 28_800.1);
+        await vi.waitFor(() => expect(api.modifyOrder).toHaveBeenCalledWith(77, { limitPrice: 28_800 }));
+        c.stop();
+    });
+
+    it('puts a dragged stop entry on the grid too', async () => {
+        const api = bridge({
+            positions: vi.fn(async () => [position({ type: 1, size: 2 })]),
+            openOrders: vi.fn(async () => [order({ id: 78, type: 4, side: 0, stopPrice: 29_500 })]),
+        });
+        const { c } = await controllerWith(api);
+        c.moveOrder(78, 29_410.29);
+        await vi.waitFor(() => expect(api.modifyOrder).toHaveBeenCalledWith(78, { stopPrice: 29_410.25 }));
+        c.stop();
+    });
+});
+
+describe('ProjectX remembering its own entries across controllers', () => {
+    function stubStorage(): Map<string, string> {
+        const cells = new Map<string, string>();
+        (globalThis as unknown as { localStorage: unknown }).localStorage = {
+            getItem: (k: string) => cells.get(k) ?? null,
+            setItem: (k: string, v: string) => void cells.set(k, v),
+            removeItem: (k: string) => void cells.delete(k),
+        };
+        return cells;
+    }
+
+    async function keyed(api: ReturnType<typeof bridge>, accountKey: string) {
+        const notes: Array<[string, string]> = [];
+        const c = new ProjectXController({
+            ticker: 'NQU6', dealing: DEALING, accountName: ACCOUNT.name, accountKey,
+            notify: (m, k) => notes.push([k, m]),
+        });
+        c.start();
+        await vi.waitFor(() => expect(c.readAt()).toBeGreaterThan(0));
+        return { c, notes };
+    }
+
+    const entry = order({ id: 77, type: 1, side: 0, limitPrice: 28_800, stopPrice: null });
+
+    /** Place a resting entry through a first controller, then drop that controller. */
+    async function placeEntryAndRestart(key: string): Promise<void> {
+        let placed = false;
+        const first = bridge({
+            openOrders: vi.fn(async () => (placed ? [entry] : [])),
+            placeOrder: vi.fn(async () => { placed = true; return { orderId: 77 }; }),
+        });
+        const { c } = await keyed(first, key);
+        c.order({ side: 'buy', size: 1, type: 'limit', limitPrice: 28_800 });
+        await vi.waitFor(() => expect(c.orders().map((o) => o.id)).toEqual([77]));
+        c.stop();
+    }
+
+    it('does not sweep an entry the previous controller placed — a restart is not a reason to cancel it', async () => {
+        stubStorage();
+        await placeEntryAndRestart('projectx:42');
+        const api = bridge({ openOrders: vi.fn(async () => [entry]) });
+        const { c } = await keyed(api, 'projectx:42');
+        expect(api.cancelOrder).not.toHaveBeenCalled();
+        expect(c.orders().map((o) => o.id)).toEqual([77]);
+        c.stop();
+    });
+
+    it("keeps one account's entries apart from another's", async () => {
+        stubStorage();
+        await placeEntryAndRestart('projectx:42');
+        const api = bridge({ openOrders: vi.fn(async () => [entry]) });
+        const { c } = await keyed(api, 'projectx:43');
+        await vi.waitFor(() => expect(api.cancelOrder).toHaveBeenCalledWith(77));
+        c.stop();
+    });
+
+    it('forgets an id once the venue no longer lists it', async () => {
+        const cells = stubStorage();
+        await placeEntryAndRestart('projectx:42');
+        expect(JSON.parse(cells.get('midorii-projectx-working:projectx:42')!)).toEqual([77]);
+        const api = bridge({ openOrders: vi.fn(async () => []) });
+        const { c } = await keyed(api, 'projectx:42');
+        expect(JSON.parse(cells.get('midorii-projectx-working:projectx:42')!)).toEqual([]);
+        c.stop();
+    });
+
+    it('stops sweeping, and says so once, when the record cannot be read', async () => {
+        const cells = stubStorage();
+        cells.set('midorii-projectx-working:projectx:42', '{ not json');
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        const api = bridge({ openOrders: vi.fn(async () => [entry]) });
+        const { c, notes } = await keyed(api, 'projectx:42');
+        c.refreshVisuals();
+        await vi.waitFor(() => expect(api.openOrders.mock.calls.length).toBeGreaterThan(0));
+        expect(api.cancelOrder).not.toHaveBeenCalled();
+        expect(notes.filter(([k, m]) => k === 'error' && /not being cleaned up/.test(m))).toHaveLength(1);
+        c.stop();
+    });
+});
+
+describe('ProjectX cancelling orders', () => {
+    it('leaves the stop and target of an open position standing', async () => {
+        const api = bridge({
+            positions: vi.fn(async () => [position({ type: 1, size: 2 })]),
+            openOrders: vi.fn(async () => [
+                order({ id: 10, type: 4, side: 1, stopPrice: 28_900 }),
+                order({ id: 11, type: 1, side: 1, limitPrice: 29_200, stopPrice: null }),
+                order({ id: 77, type: 1, side: 0, limitPrice: 28_800, stopPrice: null }),
+            ]),
+        });
+        const { c } = await controllerWith(api);
+        c.cancelAll();
+        await vi.waitFor(() => expect(api.cancelOrder).toHaveBeenCalled());
+        expect(api.cancelOrder.mock.calls).toEqual([[77]]);
+        c.stop();
+    });
+});
+
+describe('ProjectX several protective legs on one position', () => {
+    const two = { positions: [position({ type: 1, size: 2 })] };
+    const stops = (...sizes: number[]) => sizes.map((size, i) => order({ id: 10 + i * 2, type: 4, side: 1, size, stopPrice: 28_900 }));
+
+    it('leaves two stops of one alone on a position of two', async () => {
+        const api = bridge({ positions: vi.fn(async () => two.positions), openOrders: vi.fn(async () => stops(1, 1)) });
+        const { c } = await controllerWith(api);
+        expect(api.modifyOrder).not.toHaveBeenCalled();
+        expect(api.cancelOrder).not.toHaveBeenCalled();
+        c.stop();
+    });
+
+    it('keeps every leg out of the order list', async () => {
+        const api = bridge({ positions: vi.fn(async () => two.positions), openOrders: vi.fn(async () => stops(1, 1)) });
+        const { c } = await controllerWith(api);
+        expect(c.book().orders).toEqual([]);
+        expect(c.positions()[0]!.stopOrderIds).toEqual([10, 12]);
+        c.stop();
+    });
+
+    it("cancels the last leg when the position shrinks below the legs' total", async () => {
+        const api = bridge({
+            positions: vi.fn(async () => [position({ type: 1, size: 1 })]),
+            openOrders: vi.fn(async () => stops(1, 1)),
+        });
+        const { c } = await controllerWith(api);
+        await vi.waitFor(() => expect(api.cancelOrder).toHaveBeenCalledWith(12));
+        expect(api.cancelOrder).not.toHaveBeenCalledWith(10);
+        expect(api.modifyOrder).not.toHaveBeenCalled();
+        c.stop();
+    });
+
+    it('raises the first leg when the legs fall short of the position', async () => {
+        const api = bridge({
+            positions: vi.fn(async () => [position({ type: 1, size: 3 })]),
+            openOrders: vi.fn(async () => [
+                order({ id: 11, type: 1, side: 1, size: 1, limitPrice: 29_200, stopPrice: null }),
+                order({ id: 13, type: 1, side: 1, size: 1, limitPrice: 29_200, stopPrice: null }),
+            ]),
+        });
+        const { c } = await controllerWith(api);
+        await vi.waitFor(() => expect(api.modifyOrder).toHaveBeenCalledWith(11, { size: 2 }));
+        c.stop();
+    });
+
+    it('moves every leg when the stop is dragged', async () => {
+        const api = bridge({ positions: vi.fn(async () => two.positions), openOrders: vi.fn(async () => stops(1, 1)) });
+        const { c } = await controllerWith(api);
+        c.protect({ stopLoss: 28_800 });
+        await vi.waitFor(() => expect(api.modifyOrder).toHaveBeenCalledTimes(2));
+        expect(api.modifyOrder).toHaveBeenCalledWith(10, { stopPrice: 28_800 });
+        expect(api.modifyOrder).toHaveBeenCalledWith(12, { stopPrice: 28_800 });
+        c.stop();
+    });
+
+    it('cancels every leg when the stop is removed', async () => {
+        const api = bridge({ positions: vi.fn(async () => two.positions), openOrders: vi.fn(async () => stops(1, 1)) });
+        const { c } = await controllerWith(api);
+        c.protect({ stopLoss: null });
+        await vi.waitFor(() => expect(api.cancelOrder).toHaveBeenCalledTimes(2));
+        expect((api.cancelOrder.mock.calls as unknown as number[][]).map(([id]) => id).sort()).toEqual([10, 12]);
+        c.stop();
+    });
+
+    it('cancels every leg before a reverse', async () => {
+        const api = bridge({ positions: vi.fn(async () => two.positions), openOrders: vi.fn(async () => stops(1, 1)) });
+        const { c } = await controllerWith(api);
+        c.reverse();
+        await vi.waitFor(() => expect(api.placeOrder).toHaveBeenCalled());
+        expect((api.cancelOrder.mock.calls as unknown as number[][]).map(([id]) => id).sort()).toEqual([10, 12]);
+        c.stop();
+    });
+
+    it('cancels every leg of the stop it replaces with a trailing one', async () => {
+        const api = bridge({ positions: vi.fn(async () => two.positions), openOrders: vi.fn(async () => stops(1, 1)) });
+        const { c } = await controllerWith(api);
+        c.mark(29_000);
+        c.setTrailing(10);
+        await vi.waitFor(() => expect(api.cancelOrder).toHaveBeenCalledTimes(2));
+        expect((api.cancelOrder.mock.calls as unknown as number[][]).map(([id]) => id).sort()).toEqual([10, 12]);
+        c.stop();
+    });
+});
+
+describe('ProjectX flatten', () => {
+    it('closes the position and cancels the pending entry, not the position\'s own protection', async () => {
+        const api = bridge({
+            positions: vi.fn(async () => [position({ type: 1, size: 2 })]),
+            openOrders: vi.fn(async () => [
+                order({ id: 10, type: 4, side: 1, stopPrice: 28_900 }),
+                order({ id: 77, type: 1, side: 0, limitPrice: 28_800, stopPrice: null }),
+            ]),
+        });
+        const { c } = await controllerWith(api);
+        flattenAll(c);
+        await vi.waitFor(() => expect(api.closePosition).toHaveBeenCalledTimes(1));
+        await vi.waitFor(() => expect(api.cancelOrder).toHaveBeenCalledWith(77));
+        expect(api.cancelOrder).not.toHaveBeenCalledWith(10);
+        c.stop();
+    });
+});
+
+describe('ProjectX: the stop and target planned on a resting entry', () => {
+    /** A venue that lists the entry once it has been placed, and says nothing of its brackets. */
+    function venueWithEntry(id = 77) {
+        let placed = false;
+        return bridge({
+            openOrders: vi.fn(async () => (placed
+                ? [order({ id, type: 1, side: 0, size: 1, limitPrice: 28_800, stopPrice: null })]
+                : [])),
+            placeOrder: vi.fn(async () => { placed = true; return { orderId: id }; }),
+        });
+    }
+
+    const placeBracketed = async (c: Awaited<ReturnType<typeof controllerWith>>['c']) => {
+        c.order({ side: 'buy', size: 1, type: 'limit', limitPrice: 28_800, bracket: { stopLoss: 28_700, takeProfit: 29_000 } });
+        await vi.waitFor(() => expect(c.orders().map((o) => o.id)).toEqual([77]));
+    };
+
+    const sink = () => {
+        const states: Array<{ orders: Array<Record<string, unknown>> }> = [];
+        return {
+            states,
+            handle: { setInput: () => {}, setInputs: (o: Record<string, string>) => { for (const v of Object.values(o)) states.push(JSON.parse(v)); } },
+        };
+    };
+
+    it('shows the levels the entry was sent with, in the book and on the chart', async () => {
+        const api = venueWithEntry();
+        const { c } = await controllerWith(api);
+        const out = sink();
+        c.attachIndicator(out.handle as never);
+        await placeBracketed(c);
+        expect(c.book().orders[0]).toMatchObject({ stopLoss: 28_700, takeProfit: 29_000 });
+        // 100 points = 400 ticks of $5, on one contract, each way.
+        expect(out.states[out.states.length - 1]!.orders[0]).toMatchObject({
+            stopPrice: 28_700, targetPrice: 29_000, stopPnl: -2_000, targetPnl: 4_000,
+        });
+        c.stop();
+    });
+
+    it('offers no handle on them — the gateway cannot change a bracket, only the entry', async () => {
+        const api = venueWithEntry();
+        const { c } = await controllerWith(api);
+        const out = sink();
+        c.attachIndicator(out.handle as never);
+        await placeBracketed(c);
+        expect(out.states[out.states.length - 1]!.orders[0]!.levelsMovable).toBeFalsy();
+        expect((c as unknown as { protectOrder?: unknown }).protectOrder).toBeUndefined();
+        c.stop();
+    });
+
+    it('keeps them at their distance when the entry is dragged — the bracket is relative to the fill', async () => {
+        const api = venueWithEntry();
+        const { c } = await controllerWith(api);
+        await placeBracketed(c);
+        // The venue lists the entry where it was moved to from the next read on.
+        api.openOrders.mockImplementation(async () => [order({ id: 77, type: 1, side: 0, size: 1, limitPrice: 28_900, stopPrice: null })]);
+        c.moveOrder(77, 28_900);
+        await vi.waitFor(() => expect(api.modifyOrder).toHaveBeenCalledWith(77, { limitPrice: 28_900 }));
+        await vi.waitFor(() => expect(c.book().orders[0]).toMatchObject({ price: 28_900, stopLoss: 28_800, takeProfit: 29_100 }));
+        c.stop();
+    });
+
+    it('mirrors them for a sell, and measures a stop entry from its trigger', async () => {
+        let placed = false;
+        const api = bridge({
+            openOrders: vi.fn(async () => (placed
+                ? [order({ id: 78, type: 4, side: 1, size: 1, limitPrice: null, stopPrice: 28_600 })]
+                : [])),
+            placeOrder: vi.fn(async () => { placed = true; return { orderId: 78 }; }),
+        });
+        const { c } = await controllerWith(api);
+        c.order({ side: 'sell', size: 1, type: 'stop', stopPrice: 28_600, bracket: { stopLoss: 28_700, takeProfit: 28_400 } });
+        await vi.waitFor(() => expect(c.orders().map((o) => o.id)).toEqual([78]));
+        expect(c.book().orders[0]).toMatchObject({ stopLoss: 28_700, takeProfit: 28_400 });
+        c.stop();
+    });
+
+    it('states nothing for an entry with no bracket, or one this app did not place', async () => {
+        const api = bridge({
+            positions: vi.fn(async () => [position({ type: 1, size: 2 })]),
+            openOrders: vi.fn(async () => [order({ id: 99, type: 1, side: 0, size: 1, limitPrice: 28_800, stopPrice: null })]),
+        });
+        const { c } = await controllerWith(api);
+        expect(c.book().orders[0]!.stopLoss ?? null).toBeNull();
+        expect(c.book().orders[0]!.takeProfit ?? null).toBeNull();
+        c.stop();
+    });
+
+    it('remembers them across a restart, under the account, and lets go once the entry is gone', async () => {
+        const cells = new Map<string, string>();
+        (globalThis as unknown as { localStorage: unknown }).localStorage = {
+            getItem: (k: string) => cells.get(k) ?? null,
+            setItem: (k: string, v: string) => void cells.set(k, v),
+            removeItem: (k: string) => void cells.delete(k),
+        };
+        try {
+            const keyed = async (api: ReturnType<typeof bridge>, accountKey: string) => {
+                const c = new ProjectXController({ ticker: 'NQU6', dealing: DEALING, accountName: ACCOUNT.name, accountKey, notify: () => {} });
+                c.start();
+                await vi.waitFor(() => expect(c.readAt()).toBeGreaterThan(0));
+                return c;
+            };
+            const first = await keyed(venueWithEntry(), 'projectx:42');
+            await placeBracketed(first);
+            first.stop();
+
+            const same = await keyed(bridge({ openOrders: vi.fn(async () => [order({ id: 77, type: 1, side: 0, size: 1, limitPrice: 28_800, stopPrice: null })]) }), 'projectx:42');
+            expect(same.book().orders[0]).toMatchObject({ stopLoss: 28_700, takeProfit: 29_000 });
+            same.stop();
+
+            // A position is open here, so the sweep leaves the entry alone and it can be looked at.
+            const other = await keyed(bridge({
+                positions: vi.fn(async () => [position({ type: 1, size: 2 })]),
+                openOrders: vi.fn(async () => [order({ id: 77, type: 1, side: 0, size: 1, limitPrice: 28_800, stopPrice: null })]),
+            }), 'projectx:43');
+            expect(other.book().orders[0]).toBeDefined();
+            expect(other.book().orders[0]!.stopLoss ?? null).toBeNull();
+            other.stop();
+
+            const gone = await keyed(bridge({ openOrders: vi.fn(async () => []) }), 'projectx:42');
+            expect(JSON.parse(cells.get('midorii-projectx-brackets:projectx:42')!)).toEqual({});
+            gone.stop();
+        } finally {
+            delete (globalThis as { localStorage?: unknown }).localStorage;
+        }
     });
 });

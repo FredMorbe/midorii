@@ -33,6 +33,40 @@ export interface BookOrder {
     stopPrice: number | null;
     reduceOnly: boolean;
     tag: string | null;
+    /** What it will carry when it fills — absolute levels or distances, per leg. */
+    bracket?: BookBracket | null;
+}
+
+/** The protection a resting order will carry: each leg a level OR a distance from the fill. */
+export interface BookBracket {
+    stopLoss?: number;
+    takeProfit?: number;
+    stopDistance?: number;
+    targetDistance?: number;
+}
+
+/**
+ * A bracket as prices, measured from where the order waits.
+ *
+ * A distance is a length with no side, so which way it goes is the order's: the stop on the
+ * losing side of the entry and the target on the winning one. Null where there is nothing to
+ * say — no bracket, or a distance and no price to measure it from.
+ */
+export function bracketLevelsOf(
+    side: 'buy' | 'sell',
+    price: number | null,
+    bracket: BookBracket | null | undefined,
+): { stopLoss: number | null; takeProfit: number | null } {
+    const toward = side === 'buy' ? 1 : -1;
+    const level = (absolute: number | undefined, distance: number | undefined, direction: 1 | -1): number | null => {
+        if (absolute != null) return absolute;
+        if (distance == null || price == null) return null;
+        return price + direction * toward * distance;
+    };
+    return {
+        stopLoss: level(bracket?.stopLoss, bracket?.stopDistance, -1),
+        takeProfit: level(bracket?.takeProfit, bracket?.targetDistance, 1),
+    };
 }
 
 /** The slice of the Broker a book needs. The real `Broker` satisfies it. */
@@ -83,6 +117,9 @@ export interface OrderRow {
     /** Where it waits — a limit's price, or a stop's trigger. */
     price: number | null;
     tag: string | null;
+    /** The stop and target it will carry when it fills, as prices. Absent where it has none. */
+    stopLoss?: number | null;
+    takeProfit?: number | null;
     /** The market it is in, on an account that holds more than one. */
     symbol?: string;
 }
@@ -179,6 +216,9 @@ export interface VenueOrder {
     size: number;
     /** `limit` or `stop`, in the app's own vocabulary. */
     kind: 'limit' | 'stop';
+    /** The protection it will carry when it fills, where the venue's account can say. */
+    stopLoss?: number | null;
+    takeProfit?: number | null;
 }
 
 /**
@@ -225,6 +265,8 @@ export function venueBook<P extends VenuePosition>(
             size: o.size,
             price: o.price,
             tag: null,
+            ...(o.stopLoss != null ? { stopLoss: o.stopLoss } : {}),
+            ...(o.takeProfit != null ? { takeProfit: o.takeProfit } : {}),
         })),
     };
 }
@@ -256,14 +298,20 @@ export function tradeBook(broker: BookSource): TradeBook {
      * cancel the same protection, one of which leaves the position looking protected. */
     const orders = broker.pending
         .filter((o) => !o.reduceOnly)
-        .map((o): OrderRow => ({
-            id: o.id,
-            side: o.side,
-            type: o.type,
-            size: o.size,
-            price: o.limitPrice ?? o.stopPrice,
-            tag: o.tag,
-        }));
+        .map((o): OrderRow => {
+            const price = o.limitPrice ?? o.stopPrice;
+            const levels = bracketLevelsOf(o.side, price, o.bracket);
+            return {
+                id: o.id,
+                side: o.side,
+                type: o.type,
+                size: o.size,
+                price,
+                tag: o.tag,
+                ...(levels.stopLoss != null ? { stopLoss: levels.stopLoss } : {}),
+                ...(levels.takeProfit != null ? { takeProfit: levels.takeProfit } : {}),
+            };
+        });
 
     return { positions, orders };
 }

@@ -21,7 +21,7 @@ export type TradeAction = 'buy' | 'sell' | 'flatten' | 'cancelAll' | 'breakEven'
 export const TRADE_ACTIONS: ReadonlyArray<{ id: TradeAction; label: string; hint: string }> = [
     { id: 'buy', label: 'Buy', hint: 'Sends the ticket as it stands, pointed long.' },
     { id: 'sell', label: 'Sell', hint: 'Sends the ticket as it stands, pointed short.' },
-    { id: 'flatten', label: 'Flatten', hint: 'Closes every open position at market.' },
+    { id: 'flatten', label: 'Flatten', hint: 'Closes every open position at market. On ProjectX and Capital.com it cancels resting orders too.' },
     { id: 'cancelAll', label: 'Cancel orders', hint: 'Cancels everything resting.' },
     { id: 'breakEven', label: 'Break-even', hint: 'Moves the stop to the entry, where the venue offers it.' },
 ];

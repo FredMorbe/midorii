@@ -147,11 +147,13 @@ export function mountProjectXTrading(opts: ProjectXMountOptions): ProjectXMount 
         counts: () => ({ positions: controller.positions().length, orders: controller.orders().length }),
         actions: {
             order: (spec) => guarded(ws, () => { guardLimits(spec); controller.order(spec); }),
-            flatten: () => guarded(ws, () => {
-                for (const position of controller.positions()) controller.closeOne(position.id);
-            }),
+            flatten: () => guarded(ws, () => flattenAll(controller)),
             cancelAll: () => guarded(ws, () => controller.cancelAll()),
         },
+        // The same reading the band's note is made from — see the staleNote there.
+        stale: () => (controller.isStale()
+            ? 'The account is not answering — what is shown may be out of date.'
+            : null),
         risk: riskOf(opts.settings()),
         /* Built from the gateway's executions rather than kept by this app — the venue is the
          * one that knows what a fill realised on a contract. See projectxHistory.ts. */
@@ -196,9 +198,7 @@ export function mountProjectXTrading(opts: ProjectXMountOptions): ProjectXMount 
         protect: (levels, id) => guarded(ws, () => controller.protect(levels, id)),
         cancelOrder: (id) => guarded(ws, () => controller.cancelOrder(id)),
         cancelAll: () => guarded(ws, () => controller.cancelAll()),
-        flatten: () => {
-            for (const position of controller.positions()) guarded(ws, () => controller.closeOne(position.id));
-        },
+        flatten: () => guarded(ws, () => flattenAll(controller)),
     });
     off.push(() => dock.el.remove());
 
@@ -394,9 +394,7 @@ export function mountProjectXTrading(opts: ProjectXMountOptions): ProjectXMount 
         actions: {
             buy: () => sidebar.submit('buy'),
             sell: () => sidebar.submit('sell'),
-            flatten: () => {
-                for (const position of controller.positions()) guarded(ws, () => controller.closeOne(position.id));
-            },
+            flatten: () => guarded(ws, () => flattenAll(controller)),
             cancelAll: () => guarded(ws, () => controller.cancelAll()),
             breakEven: () => guarded(ws, () => {
                 controller.breakEven();

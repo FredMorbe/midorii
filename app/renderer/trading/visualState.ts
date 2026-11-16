@@ -1,4 +1,5 @@
 import type { Broker } from '../../../shared/engine/broker.js';
+import { bracketLevelsOf } from '../replay/tradeBook';
 import type { ReplayVisualState } from '../replay/replayIndicator';
 
 /**
@@ -63,8 +64,23 @@ export function visualState(broker: Broker, price: number, symbol?: string): Rep
             // reduce-only legs are a position's own stop/target — that position
             // already draws them as its levels, so they are not resting orders.
             .filter((o) => !o.reduceOnly)
-            .map((o) => ({ id: o.id, side: o.side, price: o.limitPrice ?? o.stopPrice, tag: o.tag }))
-            .filter((o): o is { id: number; side: 'buy' | 'sell'; price: number; tag: string | null } => o.price != null),
+            .map((o) => ({ id: o.id, side: o.side, price: o.limitPrice ?? o.stopPrice, tag: o.tag, order: o }))
+            .filter((o): o is typeof o & { price: number } => o.price != null)
+            .map(({ order: o, ...row }) => {
+                /* What the order will carry when it fills, drawn as lines of its own. Worth is
+                 * measured the way a position's levels are — distance, times size, times what a
+                 * point is — except from where the ORDER waits, since it has no fill yet. */
+                const levels = bracketLevelsOf(o.side, row.price, o.bracket);
+                const toward = o.side === 'buy' ? 1 : -1;
+                const worth = (level: number | null): number | null => (
+                    level == null ? null : (level - row.price) * toward * o.size * (broker.pointValue ?? 1)
+                );
+                return {
+                    ...row,
+                    ...(levels.stopLoss != null ? { stopPrice: levels.stopLoss, stopPnl: worth(levels.stopLoss) } : {}),
+                    ...(levels.takeProfit != null ? { targetPrice: levels.takeProfit, targetPnl: worth(levels.takeProfit) } : {}),
+                };
+            }),
         fills: (broker.fills as BrokerFill[])
             .filter((f) => symbol == null || f.symbol === symbol)
             .map((f) => ({ id: f.orderId, time: f.time, price: f.price, side: f.side })),

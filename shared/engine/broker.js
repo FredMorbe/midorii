@@ -460,8 +460,12 @@ export class Broker {
    * would be a new decision at an old price, taken at whatever the market has
    * done since, and that is a new order.
    *
+   * The bracket the order will carry when it fills can be replaced the same way — or taken
+   * off with null — for the reason a level can: it is what was planned, and planning it is
+   * not a new order. A patch that does not mention `bracket` leaves it exactly as it was.
+   *
    * @param {number} id
-   * @param {object} patch  any of limitPrice, stopPrice, size
+   * @param {object} patch  any of limitPrice, stopPrice, size, bracket
    * @returns {object} the amended order
    */
   modifyOrder(id, patch = {}) {
@@ -499,6 +503,11 @@ export class Broker {
         );
       }
       order.size = size;
+    }
+
+    if ('bracket' in patch) {
+      if (patch.bracket) validateBracket(patch.bracket);
+      order.bracket = patch.bracket ?? null;
     }
 
     return order;
