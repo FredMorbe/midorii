@@ -46,6 +46,38 @@ export function levelAllowed(level: 'stop' | 'target', side: 'buy' | 'sell', ent
 }
 
 /**
+ * Why a level dragged on an OPEN position may not go where it was dropped, or null if it may.
+ *
+ * Differs from {@link levelAllowed}, which holds a level to the entry of a trade that has not
+ * happened yet. Once a position is open its stop may sit on either side of the entry: a stop
+ * moved past it locks in profit, and refusing that would forbid the one thing a trailing or
+ * break-even stop is for. What a stop must still do is stay on the far side of the MARKET — a
+ * long's below the price, a short's above — because one past it is not protection but an
+ * instant exit. A target keeps its place on the winning side of the entry.
+ *
+ * `mark` is the account's newest price, 0 or absent when it has none; the check is skipped
+ * then and the venue gives its own answer.
+ */
+export function positionLevelRefusal(
+    level: 'stop' | 'target',
+    side: 'buy' | 'sell',
+    entryPrice: number,
+    price: number,
+    mark?: number,
+): string | null {
+    if (!Number.isFinite(price)) return 'That is not a price.';
+    if (level === 'target') {
+        return levelAllowed('target', side, entryPrice, price) ? null : 'A target belongs on the winning side of the entry.';
+    }
+    if (mark != null && mark > 0 && (side === 'buy' ? price >= mark : price <= mark)) {
+        return side === 'buy'
+            ? 'A stop on a long has to stay below the current price — above it, it would close the position at once.'
+            : 'A stop on a short has to stay above the current price — below it, it would close the position at once.';
+    }
+    return null;
+}
+
+/**
  * Refuses, in the words {@link levelAllowed} is explained in, a level on the wrong side of the
  * price an order waits at.
  *
@@ -128,10 +160,9 @@ export function wirePositionLevels(opts: LevelWiringOptions): () => void {
         const position = positionOf(target.positionId);
         if (!position) return;
         const side = position.size > 0 ? 'buy' : 'sell';
-        if (!levelAllowed(target.level, side, position.entryPrice, price)) {
-            notify(target.level === 'stop'
-                ? 'A stop belongs on the losing side of the entry.'
-                : 'A target belongs on the winning side of the entry.', 'error');
+        const refusal = positionLevelRefusal(target.level, side, position.entryPrice, price, controller.price());
+        if (refusal) {
+            notify(refusal, 'error');
             controller.refreshVisuals(); // the line is still where it was; redraw says so
             return;
         }

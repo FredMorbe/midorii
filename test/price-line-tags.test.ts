@@ -3,13 +3,15 @@
 // The button closes a position, so the one thing that must not drift is the agreement between
 // where it is painted and where it is hit — both come from these functions, and this is what
 // holds them to it.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
     ACTION_GAP, ACTION_SIZE, GRAB_TOLERANCE, TAG_HEIGHT, TAG_INSET, TAG_PAD,
     inRect, priceLineActionRect, priceLineHitAt, priceLineTagRect, priceLineTagSegments,
-    bracketTagWidth, declutterAxisTags,
+    bracketTagWidth, declutterAxisTags, layoutBracketTags, BRACKET_TAG_HEIGHT, BRACKET_TAG_PITCH,
 } from '../src/renderers/native/chrome/priceLineTags';
-import { levelAllowed, levelFromDrop } from '../app/renderer/replay/replayLevels';
+import { levelAllowed, levelFromDrop, wirePositionLevels } from '../app/renderer/replay/replayLevels';
+import { stopLineId, targetLineId } from '../app/renderer/replay/replayIndicator';
+import type { Vela } from '../src';
 import type { PriceLine } from '../src/core/model/scene';
 
 /** Monospace-ish stand-in: 6px a character, so widths are predictable. */
@@ -209,5 +211,92 @@ describe('declutterAxisTags', () => {
     it('has nothing to do for a single chip, or none', () => {
         expect(declutterAxisTags([100], H)).toEqual([100]);
         expect(declutterAxisTags([], H)).toEqual([]);
+    });
+});
+
+describe('layoutBracketTags', () => {
+    const P = { paneId: 'price', top: 0, bottom: 600 };
+
+    it('leaves a tag with no neighbour exactly on its line', () => {
+        expect(layoutBracketTags([{ ...P, y: 100 }, { ...P, y: 300 }])).toEqual([100, 300]);
+    });
+
+    it('stacks two tags on the same level above/below each other without overlap', () => {
+        const [a, b] = layoutBracketTags([{ ...P, y: 300 }, { ...P, y: 300 }]);
+        expect(Math.abs(a! - b!)).toBeGreaterThanOrEqual(BRACKET_TAG_HEIGHT);
+        expect((a! + b!) / 2).toBe(300);
+    });
+
+    it('keeps the order of the lines on screen', () => {
+        const out = layoutBracketTags([{ ...P, y: 302 }, { ...P, y: 300 }]);
+        expect(out[1]!).toBeLessThan(out[0]!);
+    });
+
+    it('does not mix panes', () => {
+        const out = layoutBracketTags([{ ...P, y: 300 }, { paneId: 'rsi', top: 0, bottom: 600, y: 300 }]);
+        expect(out).toEqual([300, 300]);
+    });
+
+    it('keeps a stacked tag inside the pane', () => {
+        const out = layoutBracketTags([{ ...P, y: 2 }, { ...P, y: 2 }]);
+        expect(Math.min(...out)).toBeGreaterThanOrEqual(BRACKET_TAG_HEIGHT / 2);
+    });
+
+    it('hits the tag and its button where they were moved to, not on the line', () => {
+        const l = line({ title: 'SL  +$0.00', tagStyle: 'bracket', action: 'close' });
+        const tagY = 300 + BRACKET_TAG_PITCH;
+        const tag = priceLineTagRect(measure, l.title!, true, DATA_W, tagY, 'bracket');
+        const b = priceLineActionRect(DATA_W, tagY, tag);
+        expect(priceLineHitAt(b.x + b.width / 2, tagY, l, 300, DATA_W, measure, tagY)).toBe('action');
+        expect(priceLineHitAt(tag.x + 3, tagY, l, 300, DATA_W, measure, tagY)).toBe('tag');
+        expect(priceLineHitAt(tag.x + 3, 300, l, 300, DATA_W, measure, tagY)).toBeNull();
+    });
+});
+
+describe('dragging the level of an open position', () => {
+    function wired(side: 1 | -1, mark: number) {
+        const handlers = new Map<string, (e: never) => void>();
+        const chart = { on: (event: string, cb: (e: never) => void) => { handlers.set(event, cb); return () => {}; } } as unknown as Vela;
+        const controller = {
+            price: () => mark, equity: () => 1, closeOne: () => {}, refreshVisuals: vi.fn(), protect: vi.fn(),
+            positions: () => [{ id: 7, size: side, entryPrice: 100 }],
+        };
+        const notify = vi.fn();
+        wirePositionLevels({ chart, controller: controller as never, notify });
+        const drop = (level: 'stop' | 'target', price: number) =>
+            handlers.get('priceline:moved')!({ id: level === 'stop' ? stopLineId(7) : targetLineId(7), price } as never);
+        return { controller, notify, drop };
+    }
+
+    it('lets a long\'s stop go past the entry into profit, to protect it', () => {
+        const { controller, notify, drop } = wired(1, 110);
+        drop('stop', 105);
+        expect(notify).not.toHaveBeenCalled();
+        expect(controller.protect).toHaveBeenCalledWith({ stopLoss: 105 }, 7);
+    });
+
+    it('lets a short\'s stop go past the entry into profit', () => {
+        const { controller, notify, drop } = wired(-1, 90);
+        drop('stop', 95);
+        expect(notify).not.toHaveBeenCalled();
+        expect(controller.protect).toHaveBeenCalledWith({ stopLoss: 95 }, 7);
+    });
+
+    it('still refuses a stop on the wrong side of the market — that would close the position at once', () => {
+        const long = wired(1, 110);
+        long.drop('stop', 112);
+        expect(long.controller.protect).not.toHaveBeenCalled();
+        expect(long.notify).toHaveBeenCalledWith(expect.stringMatching(/below the current price/), 'error');
+        const short = wired(-1, 90);
+        short.drop('stop', 88);
+        expect(short.controller.protect).not.toHaveBeenCalled();
+        expect(short.notify).toHaveBeenCalledWith(expect.stringMatching(/above the current price/), 'error');
+    });
+
+    it('keeps a target on the winning side of the entry', () => {
+        const { controller, notify, drop } = wired(1, 110);
+        drop('target', 95);
+        expect(controller.protect).not.toHaveBeenCalled();
+        expect(notify).toHaveBeenCalledWith('A target belongs on the winning side of the entry.', 'error');
     });
 });

@@ -15,7 +15,7 @@ import { paneAxisTicks, formatAxisValue, timeTicks } from './ticks';
 import { axisColumnX, PANE_SEPARATOR_PX } from './axisLayout';
 import {
     priceLineActionRect, priceLineHitAt, priceLineTagRect, priceLineTagSegments,
-    declutterAxisTags, AXIS_TAG_HEIGHT, TAG_PAD, TAG_RADIUS, BRACKET_GRIP_WIDTH,
+    declutterAxisTags, layoutBracketTags, AXIS_TAG_HEIGHT, TAG_PAD, TAG_RADIUS, BRACKET_GRIP_WIDTH,
     BRACKET_SEGMENT_GAP, BRACKET_TIP_WIDTH, type PriceLineHit, type Rect,
 } from './priceLineTags';
 import { parseColor } from '../backend/gl/color';
@@ -362,6 +362,7 @@ export class ChromeRenderer {
         ctx.font = this.tagFont(theme);
         ctx.textBaseline = 'middle';
         const chips: AxisChip[] = [];
+        const tagYs = this.bracketTagYs(scene, coords, panes);
         for (const model of scene.indicators.values()) {
             for (const pl of model.priceLines) {
                 if (!pl.title && !pl.axisTag && !pl.action) continue;
@@ -371,12 +372,16 @@ export class ChromeRenderer {
                 if (y < pane.bounds.top || y > pane.bounds.top + pane.bounds.height) continue;
                 const color = pl.color ?? theme.textColor;
                 const ink = tagTextColor(color, theme.background);
+                // Where the tag sits: on its line, or stacked clear of a neighbour's tag.
+                const ty = tagYs.get(pl) ?? y;
                 let tagRect: Rect | undefined;
                 if (pl.title) {
                     const tag = pl.titleColor ?? color;
-                    tagRect = priceLineTagRect(ctx, pl.title, !!pl.action, dataW, y, pl.tagStyle);
-                    if (pl.tagStyle === 'bracket') this.drawBracketTag(ctx, tagRect, pl.title, tag, theme.background, y);
-                    else {
+                    tagRect = priceLineTagRect(ctx, pl.title, !!pl.action, dataW, ty, pl.tagStyle);
+                    if (pl.tagStyle === 'bracket') {
+                        if (Math.abs(ty - y) > 0.5) this.drawBracketLeader(ctx, tagRect, ty, dataW, y, color);
+                        this.drawBracketTag(ctx, tagRect, pl.title, tag, theme.background, ty);
+                    } else {
                         ctx.fillStyle = tag;
                         roundRect(ctx, tagRect.x, tagRect.y, tagRect.width, tagRect.height, TAG_RADIUS);
                         ctx.fill();
@@ -388,13 +393,13 @@ export class ChromeRenderer {
                 }
                 if (pl.action === 'close') {
                     const actionColor = pl.tagStyle === 'bracket' ? (pl.titleColor ?? color) : theme.downColor;
-                    const b = priceLineActionRect(dataW, y, pl.tagStyle === 'bracket' ? tagRect : undefined);
+                    const b = priceLineActionRect(dataW, ty, pl.tagStyle === 'bracket' ? tagRect : undefined);
                     const cx = b.x + b.width / 2;
                     /* Filled badges keep the universal down-colour warning. A trading bracket
                      * treats the ring as part of its level, so its outline follows the bracket. */
                     ctx.fillStyle = theme.background;
                     ctx.beginPath();
-                    ctx.arc(cx, y, b.width / 2 - 1, 0, Math.PI * 2);
+                    ctx.arc(cx, ty, b.width / 2 - 1, 0, Math.PI * 2);
                     ctx.fill();
                     ctx.strokeStyle = actionColor;
                     ctx.lineWidth = 1.5;
@@ -405,10 +410,10 @@ export class ChromeRenderer {
                     ctx.lineWidth = 1.5;
                     const arm = b.width / 2 - 6;
                     ctx.beginPath();
-                    ctx.moveTo(cx - arm, y - arm);
-                    ctx.lineTo(cx + arm, y + arm);
-                    ctx.moveTo(cx + arm, y - arm);
-                    ctx.lineTo(cx - arm, y + arm);
+                    ctx.moveTo(cx - arm, ty - arm);
+                    ctx.lineTo(cx + arm, ty + arm);
+                    ctx.moveTo(cx + arm, ty - arm);
+                    ctx.lineTo(cx - arm, ty + arm);
                     ctx.stroke();
                 }
                 if (pl.axisTag) {
@@ -429,6 +434,42 @@ export class ChromeRenderer {
         this.drawAxisChips(ctx, chips, dataW);
         this.drawPriceLineDrag(ctx, scene, coords, theme, dataW, panes);
         ctx.textBaseline = 'alphabetic';
+    }
+
+    /**
+     * Where each bracket tag is centred: on its own line, unless that would overlap another
+     * bracket tag, in which case the colliding tags are stacked. Shared by painting and hit
+     * testing so the two always agree on where a tag (and its ✕) is.
+     */
+    bracketTagYs(scene: SceneGraph, coords: CoordinateSystem, panes: readonly PaneNode[]): Map<PriceLine, number> {
+        const lines: PriceLine[] = [];
+        const items: { paneId: string; y: number; top: number; bottom: number }[] = [];
+        for (const model of scene.indicators.values()) {
+            for (const pl of model.priceLines) {
+                if (!pl.title || pl.tagStyle !== 'bracket') continue;
+                const pane = panes.find((p) => p.id === pl.paneId);
+                if (!pane || pane.collapsed || pane.bounds.height <= 0) continue;
+                const y = coords.priceToY(pl.price, pane.scale, pane.bounds);
+                if (y < pane.bounds.top || y > pane.bounds.top + pane.bounds.height) continue;
+                lines.push(pl);
+                items.push({ paneId: pl.paneId, y, top: pane.bounds.top, bottom: pane.bounds.top + pane.bounds.height });
+            }
+        }
+        const ys = layoutBracketTags(items);
+        return new Map(lines.map((pl, i) => [pl, ys[i]!]));
+    }
+
+    /** A hairline from a tag that was stacked off its level back to the level's end at the plot edge. */
+    private drawBracketLeader(ctx: CanvasRenderingContext2D, r: Rect, tagY: number, dataW: number, lineY: number, color: string): void {
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.globalAlpha = 0.7;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(r.x + r.width, tagY);
+        ctx.lineTo(dataW, lineY);
+        ctx.stroke();
+        ctx.restore();
     }
 
     /** The chart-side treatment used by trade brackets: outlined, segmented, and handle-like. */
@@ -584,11 +625,11 @@ export class ChromeRenderer {
      * What the pointer has hold of on a price line, measured with the font the tag is PAINTED
      * in — which is why this lives here and not in the input layer.
      */
-    hitPriceLine(x: number, y: number, line: PriceLine, lineY: number, dataW: number, theme: VelaTheme): PriceLineHit | null {
+    hitPriceLine(x: number, y: number, line: PriceLine, lineY: number, dataW: number, theme: VelaTheme, tagY: number = lineY): PriceLineHit | null {
         const ctx = this.ctx;
         if (!ctx) return null;
         ctx.font = this.tagFont(theme);
-        return priceLineHitAt(x, y, line, lineY, dataW, ctx);
+        return priceLineHitAt(x, y, line, lineY, dataW, ctx, tagY);
     }
 
     /**

@@ -469,6 +469,16 @@ Vela's — the charting library Midorii is built on and forked from.
 
 - **See what a trade would lose before you send it.** As soon as you enter a size in the trade
   ticket, the chart previews the order: a dashed entry, stop and target, each tagged with what it
+- **A stop can be dragged into profit.** On an open position the stop line now goes past the
+  entry to lock in gains, instead of answering that a stop belongs on the losing side. It still
+  has to stay on the far side of the current price, since a stop beyond it would close the
+  position at once; the target keeps to the winning side.
+
+- **Overlapping trade labels no longer hide each other.** When a stop or target sits on the
+  entry, or close enough that their labels collide, the labels stack above and below one
+  another with a short line back to their level, so the open profit and loss stays readable.
+  The close button moves with its label.
+
   comes to in money, with the stop's share of equity alongside. A market order's entry moves with
   the price; a limit or stop keeps its level, and starts at the current price when none was typed.
   Drag the stop or target on the chart to set them, pull a missing one out of a market entry, or

@@ -1948,12 +1948,13 @@ export class NativeRenderer implements IChartRenderer {
      */
     private hitPriceLine(x: number, y: number): { line: PriceLine; paneId: string; kind: PriceLineHit } | null {
         let found: { line: PriceLine; paneId: string; kind: PriceLineHit } | null = null;
+        const tagYs = this.chrome.bracketTagYs(this.scene, this.coords, this.scene.orderedPanes());
         for (const model of this.scene.indicators.values()) {
             for (const pl of model.priceLines) {
                 const pane = this.scene.panes.get(pl.paneId);
                 if (!pane || pane.collapsed || pane.bounds.height <= 0) continue;
                 const lineY = this.coords.priceToY(pl.price, pane.scale, pane.bounds);
-                const kind = this.chrome.hitPriceLine(x, y, pl, lineY, this.coords.width, this.theme);
+                const kind = this.chrome.hitPriceLine(x, y, pl, lineY, this.coords.width, this.theme, tagYs.get(pl) ?? lineY);
                 if (kind) found = { line: pl, paneId: pl.paneId, kind };
             }
         }

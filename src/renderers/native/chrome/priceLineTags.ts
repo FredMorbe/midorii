@@ -101,6 +101,39 @@ export function priceLineTagRect(
     return { x: right - width, y: y - height / 2, width, height };
 }
 
+/** Vertical pitch of stacked bracket tags: their height plus a hairline of air. */
+export const BRACKET_TAG_PITCH = BRACKET_TAG_HEIGHT + 2;
+
+/**
+ * Where each bracket tag's centre goes so that no two of them overlap.
+ *
+ * A stop sitting on its entry (break-even) or two levels a few ticks apart would otherwise
+ * paint their tags on top of one another, and the one underneath — usually the live P&L — is
+ * unreadable. Tags that collide are stacked above/below each other as a group, centred on
+ * where they wanted to be; a tag with nobody near it stays exactly on its line.
+ *
+ * Painting and hit testing both read this, so a ✕ is always where it looks like it is.
+ *
+ * @param items  One entry per bracket tag: its pane, the y of its line, and the pane's bounds.
+ * @returns      The tag centre for each entry, in the same order as `items`.
+ */
+export function layoutBracketTags(items: readonly { paneId: string; y: number; top: number; bottom: number }[]): number[] {
+    const out = items.map((item) => item.y);
+    const byPane = new Map<string, number[]>();
+    items.forEach((item, i) => {
+        const group = byPane.get(item.paneId);
+        if (group) group.push(i);
+        else byPane.set(item.paneId, [i]);
+    });
+    const half = BRACKET_TAG_HEIGHT / 2;
+    for (const indices of byPane.values()) {
+        const first = items[indices[0]!]!;
+        const ys = declutterAxisTags(indices.map((i) => items[i]!.y), BRACKET_TAG_PITCH, first.top + half, first.bottom - half);
+        indices.forEach((i, k) => { out[i] = ys[k]!; });
+    }
+    return out;
+}
+
 /** What a pointer is over: the line's body, its tag (also a handle), or its button. */
 export type PriceLineHit = 'line' | 'tag' | 'action';
 
@@ -113,6 +146,9 @@ export type PriceLineHit = 'line' | 'tag' | 'action';
  *
  * A line that spawns levels is grabbed exactly like one that moves: which of the two a press
  * turns into is the renderer's business, not the geometry's.
+ *
+ * `tagY` is where the tag is centred when it has been moved off its line to clear a neighbour
+ * (see {@link layoutBracketTags}); the line's body is always tested at `lineY`.
  */
 export function priceLineHitAt(
     x: number,
@@ -121,9 +157,10 @@ export function priceLineHitAt(
     lineY: number,
     dataW: number,
     measure: { measureText(s: string): { width: number } },
+    tagY: number = lineY,
 ): PriceLineHit | null {
-    const tag = line.title ? priceLineTagRect(measure, line.title, !!line.action, dataW, lineY, line.tagStyle) : undefined;
-    const action = line.action ? priceLineActionRect(dataW, lineY, line.tagStyle === 'bracket' ? tag : undefined) : undefined;
+    const tag = line.title ? priceLineTagRect(measure, line.title, !!line.action, dataW, tagY, line.tagStyle) : undefined;
+    const action = line.action ? priceLineActionRect(dataW, tagY, line.tagStyle === 'bracket' ? tag : undefined) : undefined;
     if (action && inRect(x, y, action)) return 'action';
     if (tag && inRect(x, y, tag)) return 'tag';
     if ((line.draggable || line.dragSpawns) && x <= dataW && Math.abs(y - lineY) <= GRAB_TOLERANCE) return 'line';
