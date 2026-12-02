@@ -21,9 +21,19 @@ function open930(day: number): number {
     return Date.parse(`2024-03-${day}T13:30:00Z`);
 }
 
+/** Minute bars in the US cash session, 09:30 to the last one before 16:00. */
+const SESSION_BARS = 390;
+
+/**
+ * A whole session: the rows given, then quiet bars at the last close until the 16:00 close. The
+ * strategy plans its exit by the session's clock, so a session that stopped after its first ten
+ * minutes would not be one it could get flat in.
+ */
 function session(day: number, rows: readonly Row[], volume: number): OHLCV[] {
     const t0 = open930(day);
-    return rows.map(([open, high, low, close], i) => ({
+    const last = rows[rows.length - 1]![3];
+    const full: Row[] = [...rows, ...Array.from({ length: SESSION_BARS - rows.length }, () => [last, last, last, last] as Row)];
+    return full.map(([open, high, low, close], i) => ({
         time: t0 + i * MIN, open, high, low, close, volume,
     }));
 }
@@ -209,12 +219,12 @@ describe('getting out', () => {
     it('is flat by the session close, not the next morning', () => {
         const trade = run().trades[0] as Trade;
 
-        // The close is ordered on the second-to-last bar so it fills on the last one. Filling
-        // on the next bar instead would exit at 09:30 the following day, across the gap.
+        // The close is ordered on the second-to-last bar so it fills on the last one, 15:59.
+        // Filling on the next bar instead would exit at 09:30 the following day, across the gap.
         expect(trade.exitTag).toBe('session-close');
-        expect(trade.closedAt).toBe(open930(14) + 9 * MIN);
-        expect(trade.exitPrice).toBe(104);
-        expect(trade.netPnl).toBeCloseTo(500 * 1.5, 6);
+        expect(trade.closedAt).toBe(open930(14) + (SESSION_BARS - 1) * MIN);
+        expect(trade.exitPrice).toBe(104.2);
+        expect(trade.netPnl).toBeCloseTo(500 * 1.7, 6);
     });
 
     it('leaves nothing open at the end of the run', () => {

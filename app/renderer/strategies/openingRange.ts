@@ -180,8 +180,8 @@ const DETECTION_KEYS = ['session', 'rangeMinutes', 'atrDays', 'relVolumeDays'] a
 interface SessionState {
     /** The entry order waiting at the range edge. */
     orderId: number;
-    /** The bar to cancel it on and to order the close from — one before the session's last. */
-    flatIndex: number;
+    /** When to cancel it and order the close — the open of the bar before the session's last. */
+    flatAt: number;
 }
 
 function numberOf(params: StrategyParams, key: string): number {
@@ -279,7 +279,7 @@ export const OPENING_RANGE_STRATEGY: StrategySpec = {
                 const session = ctx.state.session as SessionState | undefined;
                 if (session) {
                     // Still mid-session: the day already had its one order.
-                    if (ctx.index < session.flatIndex) return;
+                    if (ctx.time < session.flatAt) return;
 
                     /* The close is ordered here, one bar early, so it fills on the session's
                      * last bar instead of the next morning — see the header. The entry goes at
@@ -305,10 +305,13 @@ export const OPENING_RANGE_STRATEGY: StrategySpec = {
                     if (range.relativeVolume * 100 < minRelVolume) return;
                 }
 
-                /* Nowhere to get flat. A session with one bar left after the range could fill an
-                 * entry it could never exit, and the position would run into the next day. */
-                const flatIndex = range.sessionEndIndex - 1;
-                if (flatIndex <= range.index) return;
+                /* When to get flat: the bar before the session's last one, so the close fills on
+                 * the last bar. Read off the calendar rather than off where the bars run out — a
+                 * bot's history ends at the bar that just closed, and an end read from that would
+                 * put the exit on the very bar the setup appears. No room for it means a session
+                 * with one bar left after the range, which could fill an entry it could never exit. */
+                const flatAt = range.sessionClose - 2 * range.stepMs;
+                if (flatAt <= ctx.time) return;
 
                 const stopDistance = range.atr * (atrStopPct / 100);
                 if (!(stopDistance > 0)) return;
@@ -341,7 +344,7 @@ export const OPENING_RANGE_STRATEGY: StrategySpec = {
                         : { stopDistance },
                     tag: range.day,
                 });
-                ctx.state.session = { orderId: order.id, flatIndex } satisfies SessionState;
+                ctx.state.session = { orderId: order.id, flatAt } satisfies SessionState;
             },
         };
     },

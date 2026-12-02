@@ -21,7 +21,7 @@
  * At most the member being written. Reading stops at a member that ends early and keeps
  * everything before it, and a damaged file is repaired before anything new is appended to it.
  */
-import { appendFile, mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -202,6 +202,18 @@ export async function writeRecordingMeta(root, name, meta) {
   const tmp = `${file}.tmp`;
   await writeFile(tmp, JSON.stringify(meta, null, 2));
   await rename(tmp, file);
+}
+
+/**
+ * Remove one contract's recorded tape — every day of it, and what was written down about the
+ * contract. Answers whether there was one. The candles built from it are a dataset in the bar
+ * store and are not touched: they are removed there, like any other dataset.
+ */
+export async function deleteRecording(root, name) {
+  const dir = path.join(root, requireName(name));
+  if (!existsSync(dir)) return false;
+  await rm(dir, { recursive: true, force: true });
+  return true;
 }
 
 /** What has been recorded: one entry per contract, with its days and how much disk it takes. */

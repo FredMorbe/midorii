@@ -20,6 +20,15 @@ const run = () => saveRun(dir, {
     stats: { netPnl: 0, returnPct: 0, winRate: null, tradeCount: 0, maxDrawdownPct: 0, profitFactor: null, expectancy: null, feesPaid: 0 },
 });
 
+describe('runs stored at the same moment', () => {
+    it('are all kept, in the files and in the list', async () => {
+        const saved = await Promise.all(Array.from({ length: 6 }, () => run()));
+        const listed = (await listRuns(dir)).map((r) => r.id).sort();
+        expect(listed).toEqual(saved.map((r) => r.id).sort());
+        expect(new Set(listed).size).toBe(6);
+    });
+});
+
 describe('what a tag is', () => {
     it('is trimmed, without a leading hash, once per spelling, and cut to length', () => {
         expect(normalizeTags('  #FOMO ,  revenge  trade, fomo , ,#')).toEqual(['FOMO', 'revenge trade']);

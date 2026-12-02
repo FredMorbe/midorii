@@ -46,6 +46,9 @@ contextBridge.exposeInMainWorld('midori', {
     toggleMaximize: () => ipcRenderer.send('window:toggle-maximize'),
     close: () => ipcRenderer.send('window:close'),
     readyToClose: () => ipcRenderer.send('window:close-ready'),
+    askingBeforeClose: () => ipcRenderer.send('window:close-asking'),
+    confirmClose: () => ipcRenderer.send('window:close-confirmed'),
+    cancelClose: () => ipcRenderer.send('window:close-cancelled'),
     onCloseRequested: (handler) => {
       const listener = () => handler();
       ipcRenderer.on('window:close-requested', listener);
@@ -117,6 +120,7 @@ contextBridge.exposeInMainWorld('midori', {
   recorder: {
     status: () => invoke('recorder:status'),
     setEnabled: (enabled) => invoke('recorder:set-enabled', enabled),
+    delete: (name) => invoke('recorder:delete', name),
   },
 
   /* What the recorder kept, read back for a replay. */
@@ -158,6 +162,10 @@ contextBridge.exposeInMainWorld('midori', {
     results: (request) => invoke('search:results', request),
     export: (request) => invoke('search:export', request),
     review: (request) => invoke('search:review', request),
+  },
+  /* Sampled price paths from the local forecast worker. */
+  forecast: {
+    kronos: (request) => invoke('forecast:kronos', request),
   },
   sweep: {
     save: (request) => invoke('sweep:save', request),

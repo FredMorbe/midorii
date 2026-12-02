@@ -33,6 +33,7 @@ import { registerSilverBullet } from './core/native-indicators/silverbullet';
 import { registerCrt } from './core/native-indicators/crt';
 import { registerAmdFvg } from './core/native-indicators/amd-fvg';
 import { registerAmdCycles } from './core/native-indicators/amd-cycles';
+import { registerAmdFable } from './core/native-indicators/amd-fable';
 import { registerRangeFakeout } from './core/native-indicators/range-fakeout';
 import { registerClassicIndicators } from './core/native-indicators/classics';
 
@@ -86,6 +87,7 @@ export class Vela {
         registerCrt();
         registerAmdFvg();
         registerAmdCycles();
+        registerAmdFable();
         registerRangeFakeout();
         registerClassicIndicators();
         const element = resolveElement(container);

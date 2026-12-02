@@ -69,8 +69,16 @@ export interface OpeningRange {
     index: number;
     /** The session's first bar — where the range starts on a chart. */
     startIndex: number;
-    /** The session's last bar. Nothing about this range survives it. */
+    /**
+     * The session's last bar SEEN SO FAR. On a full history that is its last bar; on a history
+     * that ends inside the session — a bot's, every bar — it is the newest one. Not a time to plan
+     * by: {@link sessionClose} is.
+     */
     sessionEndIndex: number;
+    /** When the session closes, in epoch ms — read off the calendar, so it is known at the open. */
+    sessionClose: number;
+    /** How long one bar is, in ms. */
+    stepMs: number;
     /** The local date the session belongs to, read in its own zone. */
     day: string;
     session: OpeningRangeSessionId;
@@ -205,6 +213,7 @@ export function detectOpeningRanges(bars: readonly OHLCV[], opts: OpeningRangeOp
         const s = sessions[k]!;
 
         let last = -1;
+        let count = 0;
         let high = -Infinity;
         let low = Infinity;
         let volume: number | null = null;
@@ -213,15 +222,24 @@ export function detectOpeningRanges(bars: readonly OHLCV[], opts: OpeningRangeOp
             const bar = bars[i]!;
             if (localReading(bar.time, def.zone).minutes >= rangeEnd) break;
             last = i;
+            count += 1;
             high = Math.max(high, bar.high);
             low = Math.min(low, bar.low);
             if (typeof bar.volume === 'number' && Number.isFinite(bar.volume)) volume = (volume ?? 0) + bar.volume;
         }
         openVolumes.push(volume);
 
-        /* No bar after the range means nothing could ever have been done about it — the data
-         * ends here, or the session does. Not a range, and not an event. */
-        if (last < 0 || last >= s.endIndex) continue;
+        /* Complete, or not a range: every bar of the opening minutes, from the open itself. A
+         * history that starts at 09:32 holds three bars of a five-minute range, and those are a
+         * different number wearing the same name.
+         *
+         * Known on its own last bar — the one whose close is the range's end. Waiting for a bar
+         * after it would stamp the range on a bar where a bot, whose history ends at the bar that
+         * just closed, can never see it. */
+        if (last < 0) continue;
+        const opensAt = localReading(bars[s.startIndex]!.time, def.zone).minutes;
+        if (opensAt !== def.openMin || count !== rangeMinutes / stepMinutes) continue;
+        if (localReading(bars[last]!.time, def.zone).minutes + stepMinutes < rangeEnd) continue;
 
         const open = bars[s.startIndex]!.open;
         const close = bars[last]!.close;
@@ -231,6 +249,8 @@ export function detectOpeningRanges(bars: readonly OHLCV[], opts: OpeningRangeOp
             index: last,
             startIndex: s.startIndex,
             sessionEndIndex: s.endIndex,
+            sessionClose: bars[s.startIndex]!.time + (def.closeMin - def.openMin) * MINUTE,
+            stepMs: stepMinutes * MINUTE,
             day: s.day,
             session: sessionId,
             open,

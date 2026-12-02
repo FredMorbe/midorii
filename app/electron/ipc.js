@@ -31,7 +31,7 @@ import {
   projectXContractInfo, projectXContractName, projectXOnMarketData,
 } from './data/projectx.js';
 import { createTickRecorder } from './data/tickRecorder.js';
-import { listRecordings, readRecordingMeta, readTicks } from './data/store/tickStore.js';
+import { deleteRecording, listRecordings, readRecordingMeta, readTicks } from './data/store/tickStore.js';
 import { loadRecorderEnabled, saveRecorderEnabled } from './data/store/recorderStore.js';
 import {
   binanceSpotAccount, binanceSpotCancelAll, binanceSpotCancelOrder, binanceSpotClose,
@@ -60,7 +60,7 @@ import { loadAlerts, saveAlerts } from './data/store/alertStore.js';
 import { loadBots, saveBots } from './data/store/botStore.js';
 import { clearBotAccount, loadBotAccount, saveBotAccount, sweepBotAccounts } from './data/store/botAccountStore.js';
 import { applyTitleBarTheme } from './titlebar.js';
-import { approveWindowClose } from './windowCloseGuard.js';
+import { approveWindowClose, cancelWindowClose, holdWindowClose, resumeWindowClose } from './windowCloseGuard.js';
 
 /** A replay journal is one snapshot and a line per trading call — far below this in practice. */
 const MAX_JOURNAL_CHARS = 20_000_000;
@@ -527,6 +527,16 @@ export function registerIpc() {
     if (typeof enabled !== 'boolean') throw new Error('recorder:set-enabled: say on or off');
     await saveRecorderEnabled(recorderDir(), enabled);
     await recorder.setEnabled(enabled);
+    return { enabled: recorder.isEnabled(), recordings: await listRecordings(ticksDir()) };
+  });
+
+  /* Remove one contract's recorded tape. What is in flight for it is finished first, so a
+   * write that had already started cannot put part of it back. */
+  ipcMain.handle('recorder:delete', async (_e, name) => {
+    const recording = requireString(name, 'name').toUpperCase();
+    await recorder.flush();
+    recorder.forget(recording);
+    await deleteRecording(ticksDir(), recording);
     return { enabled: recorder.isEnabled(), recordings: await listRecordings(ticksDir()) };
   });
 
@@ -1143,6 +1153,23 @@ export function registerIpc() {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win) return;
     approveWindowClose(win);
+  });
+
+  /* The renderer asking before it closes — see windowCloseGuard.js. `asking` stops the
+   * fallback clock, and the answer either starts it again or calls the close off. */
+  ipcMain.on('window:close-asking', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win) holdWindowClose(win);
+  });
+
+  ipcMain.on('window:close-confirmed', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win) resumeWindowClose(win);
+  });
+
+  ipcMain.on('window:close-cancelled', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win) cancelWindowClose(win);
   });
 
   /* A triggered price alert calls this from its notification's click handler — the

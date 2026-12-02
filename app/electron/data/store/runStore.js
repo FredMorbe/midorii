@@ -32,6 +32,7 @@ import { readFile, writeFile, rename, mkdir, readdir, unlink, rm } from 'node:fs
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { MAX_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_LABEL, normalizeTags, sniffImage } from '../../../../shared/journal.js';
+import { serialized } from './serializeWrite.js';
 
 /** Guards against a runaway loop filling the disk. */
 const MAX_RUNS = 2000;
@@ -186,7 +187,7 @@ export async function loadRun(dir, id) {
  * nothing in the UI reads. A run that needs them can be re-run — the inputs
  * are all stored.
  */
-export async function saveRun(dir, run) {
+export const saveRun = serialized(async function saveRun(dir, run) {
   if (!run || typeof run !== 'object') throw new Error('saveRun: a run object is required');
   if (!run.stats) throw new Error('saveRun: the run has no stats');
 
@@ -218,10 +219,10 @@ export async function saveRun(dir, run) {
 
   await writeAtomic(path.join(dir, INDEX_FILE), index);
   return summarize(stored);
-}
+});
 
 /** Removes one run and its index entry. Deleting what is not there is not an error. */
-export async function deleteRun(dir, id) {
+export const deleteRun = serialized(async function deleteRun(dir, id) {
   const file = runFile(dir, id);
   if (existsSync(file)) await unlink(file);
   // The images belong to the run: left behind they would be files nothing can name any more.
@@ -230,10 +231,10 @@ export async function deleteRun(dir, id) {
   const index = (await listRuns(dir)).filter((r) => r.id !== id);
   await writeAtomic(path.join(dir, INDEX_FILE), index);
   return true;
-}
+});
 
 /** Attaches or replaces the free-text note on a run. */
-export async function annotateRun(dir, id, note) {
+export const annotateRun = serialized(async function annotateRun(dir, id, note) {
   const run = await loadRun(dir, id);
   run.note = typeof note === 'string' ? note.slice(0, 2000) : '';
   await writeAtomic(runFile(dir, id), run);
@@ -241,7 +242,7 @@ export async function annotateRun(dir, id, note) {
   const index = (await listRuns(dir)).map((r) => (r.id === id ? { ...r, note: run.note } : r));
   await writeAtomic(path.join(dir, INDEX_FILE), index);
   return run.note;
-}
+});
 
 /** Applies a change to one run's entry in the index, keeping the rest of the index as it is. */
 async function patchIndex(dir, id, patch) {
@@ -270,19 +271,19 @@ function shotFile(dir, id, shot) {
 }
 
 /** Replaces the run's tags with the cleaned list and answers with what was stored. */
-export async function setRunTags(dir, id, tags) {
+export const setRunTags = serialized(async function setRunTags(dir, id, tags) {
   const run = await loadRun(dir, id);
   run.tags = normalizeTags(tags);
   await writeAtomic(runFile(dir, id), run);
   await patchIndex(dir, id, { tags: run.tags });
   return run.tags;
-}
+});
 
 /**
  * Attaches one image to a run. `data` is the bytes; what they are is judged from the bytes
  * themselves, and anything that is not a PNG or a JPEG is refused.
  */
-export async function addRunShot(dir, id, { data, label = '', takenAt = Date.now() } = {}) {
+export const addRunShot = serialized(async function addRunShot(dir, id, { data, label = '', takenAt = Date.now() } = {}) {
   const run = await loadRun(dir, id);
   const bytes = data instanceof Uint8Array ? data : data instanceof ArrayBuffer ? new Uint8Array(data) : null;
   if (!bytes) throw new Error('addRunShot: the image has to be bytes');
@@ -313,7 +314,7 @@ export async function addRunShot(dir, id, { data, label = '', takenAt = Date.now
   }
   await patchIndex(dir, id, { shots: run.shots.length });
   return shot;
-}
+});
 
 /** One image's bytes and kind. Rejects if the run does not list it or the file is gone. */
 export async function loadRunShot(dir, id, shotId) {
@@ -324,7 +325,7 @@ export async function loadRunShot(dir, id, shotId) {
 }
 
 /** Takes one image off a run, file and record both. Removing what is not there is not an error. */
-export async function removeRunShot(dir, id, shotId) {
+export const removeRunShot = serialized(async function removeRunShot(dir, id, shotId) {
   const run = await loadRun(dir, id);
   const shot = (run.shots ?? []).find((s) => s.id === shotId);
   if (!shot) return false;
@@ -333,4 +334,4 @@ export async function removeRunShot(dir, id, shotId) {
   await patchIndex(dir, id, { shots: run.shots.length });
   await unlink(shotFile(dir, id, shot)).catch(() => {});
   return true;
-}
+});

@@ -91,6 +91,27 @@ export function leftBehindNotice(ticker: string, left: { positions: number; orde
         + `Switch back to ${ticker} to manage them.`;
 }
 
+/**
+ * What to ask before the app closes over something a real account still holds, or null when
+ * there is nothing to ask about.
+ *
+ * The venue keeps a position whether this app runs or not. What it loses is the app: nothing
+ * removes a stop or a target left working once its position is gone, and a bot no longer
+ * manages what it opened.
+ */
+export function closingQuestion(held: ReadonlyArray<{ account: string; ticker: string; positions: number; orders: number }>): string | null {
+    const lines: string[] = [];
+    for (const { account, ticker, positions, orders } of held) {
+        const parts: string[] = [];
+        if (positions > 0) parts.push(`${positions} open ${positions === 1 ? 'position' : 'positions'}`);
+        if (orders > 0) parts.push(`${orders} working ${orders === 1 ? 'order' : 'orders'}`);
+        if (parts.length > 0) lines.push(`${account}: ${parts.join(' and ')} on ${ticker}.`);
+    }
+    if (lines.length === 0) return null;
+    return `${lines.join(' ')} They stay at the venue while Midorii is closed, and nothing here manages them: `
+        + 'a stop or target left over after its position closes is not removed, and a bot does not trade its exits.';
+}
+
 export function marketForAccount(
     remembered: AccountMarket | null,
     onScreen: string,
@@ -100,4 +121,25 @@ export function marketForAccount(
     if (remembered && providerOf(remembered.symbol) === provider) return remembered;
     if (onScreen && providerOf(onScreen) === provider) return { symbol: onScreen, timeframe: null };
     return null;
+}
+
+/**
+ * {@link marketForAccount}, for a venue whose instruments stop existing.
+ *
+ * A symbol resolves to its venue by prefix alone, so a dated contract that has expired still
+ * reads as this venue's — and an account left on one would be brought back to it on every
+ * arming and refused there, with the chart's own market never getting a turn. `served` asks
+ * the venue itself, and only about a market that would otherwise be chosen.
+ */
+export async function servedMarketForAccount(
+    remembered: AccountMarket | null,
+    onScreen: string,
+    provider: string,
+    providerOf: (symbol: string) => string | null,
+    served: (symbol: string) => Promise<boolean>,
+): Promise<{ symbol: string; timeframe: string | null } | null> {
+    const usable = remembered && providerOf(remembered.symbol) === provider && await served(remembered.symbol)
+        ? remembered
+        : null;
+    return marketForAccount(usable, onScreen, provider, providerOf);
 }

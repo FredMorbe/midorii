@@ -333,6 +333,11 @@ ${overlayScrollbarCss('.midorii-side-body')}
     color: var(--vela-fg-faint);
 }
 .midorii-side-hint:empty { display: none; }
+/* A price box commits when it is left, and its hint appears then. Its line is held free while
+   the box has focus, so the press that leaves it lands on what was under the pointer — the
+   switch below it, or the Buy button — rather than on whatever the hint just pushed there. */
+.midorii-side-hint { line-height: 13px; }
+.midorii-side-field:focus-within + .midorii-side-hint:empty { display: block; visibility: hidden; height: 13px; }
 .midorii-side-field aside {
     flex: 0 0 auto;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -638,6 +643,11 @@ export interface TradeSidebarOptions {
      * ticket simply arrives empty, which is what it has always done.
      */
     brackets?(): BracketSettings;
+    /**
+     * Whether this account can trail a stop once an order has filled. Absent or false and the
+     * ticket offers no trailing switch, rather than one the account would quietly ignore.
+     */
+    trailing?: boolean;
     /**
      * The instrument's own price increment, or null where it is not known.
      *
@@ -1342,12 +1352,24 @@ export function mountTradeSidebar(host: HTMLElement, opts: TradeSidebarOptions):
     });
     const stopCaption = caption(doc, 'Stop loss', stopSwitch.el);
 
+    /* Whether the stop follows the market once the order has filled. Kept from one order to the
+     * next, like the order type: it is how this session is traded, not what one trade was. */
+    const trailSwitch = toggle(doc, (on) => {
+        draft.trailStop = on;
+        refresh();
+    });
+    const trailCaption = caption(doc, 'Trail the stop', trailSwitch.el);
+    trailCaption.title = 'Once the order fills, the stop follows the price at the distance it was placed from the fill, '
+        + 'and never moves back. Until then it is an ordinary stop.';
+    trailCaption.hidden = opts.trailing !== true;
+
     const rr = stat(doc, 'Risk / reward');
 
     const exits = section(doc, 'Exits', true);
     exits.body.append(
         targetCaption, targetField, targetHint,
         stopCaption, stopField, stopHint,
+        trailCaption,
         rr.el,
     );
 

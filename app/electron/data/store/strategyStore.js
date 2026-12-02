@@ -18,6 +18,7 @@
 import { readFile, writeFile, rename, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import { serializeWrite } from './serializeWrite.js';
 
 const FILE = 'strategies.json';
 
@@ -26,18 +27,6 @@ const MAX_KEYS = 100;
 
 /** Ids are keys in one object, but they still reach a file, so they stay plain. */
 const SAFE_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
-const writes = new Map();
-
-function serializeWrite(dir, task) {
-  const previous = writes.get(dir) ?? Promise.resolve();
-  const write = previous.catch(() => undefined).then(task);
-  writes.set(dir, write);
-  void write.then(
-    () => { if (writes.get(dir) === write) writes.delete(dir); },
-    () => { if (writes.get(dir) === write) writes.delete(dir); },
-  );
-  return write;
-}
 
 function settingsPath(dir) {
   return path.join(dir, FILE);

@@ -106,6 +106,8 @@ export interface BacktestResult {
     minSize: number | null;
     /** `'intrabar'` when minute bars settled the ambiguous bars, else `'pessimistic'`. */
     resolution: 'intrabar' | 'pessimistic';
+    /** Bars whose minutes did not reach their own high and low, settled as a whole instead. */
+    uncoveredBars: number;
     elapsedMs: number;
 }
 

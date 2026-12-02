@@ -68,7 +68,7 @@ if not exist "node_modules\electron\dist\electron.exe" (
 rem --- Production build ------------------------------------------------------
 if defined USEBUILD (
   echo   Building the renderer...
-  call npm run build
+  call npm run build:app
   if errorlevel 1 (
     echo.
     echo   The build failed. Nothing was started.
@@ -78,7 +78,7 @@ if defined USEBUILD (
   )
   echo   Starting Midorii from app\dist\ ...
   echo.
-  call npx electron .
+  call npx electron . --use-build
   goto done
 )
 

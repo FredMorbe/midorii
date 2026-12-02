@@ -1,12 +1,15 @@
-import { app, BrowserWindow, nativeTheme } from 'electron';
+import { app, BrowserWindow, dialog, nativeTheme } from 'electron';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { applyStoredBinanceSpotCredentials, applyStoredBybitCredentials, applyStoredCapitalCredentials, applyStoredProjectXCredentials, registerIpc, stopRecording } from './ipc.js';
 import { loadEnvLocal } from './loadEnv.js';
 import { TITLEBAR } from './titlebar.js';
 import { guardWindowClose } from './windowCloseGuard.js';
+import { claimSingleInstance } from './singleInstance.js';
+import { createErrorLog } from './errorLog.js';
 import { restrictWindowNavigation } from './windowSecurity.js';
 import { registerSearchIpc } from './search/ipc.js';
+import { registerForecastIpc } from './forecast/ipc.js';
 import { createResearchService } from '../mcp/service.mjs';
 import { startResearchBridge } from '../mcp/bridge.mjs';
 import { loadRules } from '../mcp/store.mjs';
@@ -20,9 +23,31 @@ app.setName('project-midori');
 // and picks Electron's taskbar icon instead of the BrowserWindow icon below.
 app.setAppUserModelId('com.midorii.app');
 
+/* Asked for before anything reads or writes the data folder. A second start ends here; the
+ * handlers below still register in it, and find nothing to do. */
+const primaryInstance = claimSingleInstance(app, () => win);
+
+/* Where failures are written down — see errorLog.js. A rejection nobody handled is logged
+ * and the app goes on; an exception nobody caught is logged and then shown, because the
+ * process is in a state nothing vouches for and the person has to know. */
+const logError = createErrorLog(path.join(app.getPath('userData'), 'logs', 'errors.log'));
+process.on('unhandledRejection', (reason) => {
+  console.error('[midorii] unhandled rejection in the main process', reason);
+  logError('unhandled rejection', reason);
+});
+process.on('uncaughtException', (error) => {
+  console.error('[midorii] uncaught error in the main process', error);
+  logError('uncaught error', error);
+  dialog.showErrorBox('Midorii hit an unexpected error', `${error?.stack ?? error}\n\nIt was written to logs/errors.log in the app's data folder.`);
+});
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEV_URL = 'http://localhost:5301';
 const isDev = !app.isPackaged;
+/* Whether the renderer comes from the dev server. Running from a checkout it does, unless
+ * `--use-build` asks for the built one in app/dist (`npm run start:build`) — what a packaged
+ * app loads, without packaging it first. */
+const useDevServer = isDev && !process.argv.includes('--use-build');
 
 // Project-root .env.local — broker credentials (see .env.example). Loaded before anything
 // reads process.env.
@@ -38,6 +63,7 @@ void applyStoredProjectXCredentials();
 let win = null;
 let researchBridge = null;
 let researchStart = null;
+let forecast = null;
 
 function createWindow() {
   const theme = nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
@@ -71,7 +97,7 @@ function createWindow() {
       backgroundThrottling: false,
     },
   });
-  restrictWindowNavigation(win.webContents, isDev ? `${DEV_URL}/` : pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html')).href);
+  restrictWindowNavigation(win.webContents, useDevServer ? `${DEV_URL}/` : pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html')).href);
   guardWindowClose(win);
 
   win.once('ready-to-show', () => win.show());
@@ -90,12 +116,14 @@ function createWindow() {
   });
   win.webContents.on('did-fail-load', (_e, code, description, url) => {
     console.error(`[renderer] failed to load ${url}: ${description} (${code})`);
+    logError('renderer failed to load', `${url}: ${description} (${code})`);
   });
   win.webContents.on('render-process-gone', (_e, gone) => {
     console.error(`[renderer] process gone: ${gone.reason} (exit ${gone.exitCode})`);
+    logError('renderer gone', `${gone.reason} (exit ${gone.exitCode})`);
   });
 
-  if (isDev) {
+  if (useDevServer) {
     win.loadURL(DEV_URL);
   } else {
     win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
@@ -103,8 +131,10 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  if (!primaryInstance) return;
   registerIpc();
   registerSearchIpc(app);
+  forecast = registerForecastIpc(app);
   createWindow();
   ipcMain.handle('research:strategies', () => loadRules(path.join(app.getPath('userData'), 'strategies')));
   const service = createResearchService({ userData: app.getPath('userData'), notify: (change = {}) => {
@@ -124,6 +154,9 @@ app.whenReady().then(() => {
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
+
+// The forecast worker is a child process with a model in memory; it must not outlive the app.
+app.on('will-quit', () => forecast?.dispose());
 
 /* The recorder buffers a few seconds of feed at a time. Quitting waits for it once, so the
  * last seconds of a recorded session are on disk rather than lost with the process. */

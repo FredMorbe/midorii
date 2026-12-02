@@ -3,7 +3,9 @@
 // A wrong answer here puts the chart on a market the account cannot trade, or on the other
 // account's market — so the choice itself is asserted, not only the storage round trip.
 import { describe, it, expect } from 'vitest';
-import { leftArmedMarket, leftBehindNotice, marketForAccount, normalizeAccountMarkets } from '../app/renderer/trading/accountMarkets';
+import {
+    closingQuestion, leftArmedMarket, leftBehindNotice, marketForAccount, normalizeAccountMarkets, servedMarketForAccount,
+} from '../app/renderer/trading/accountMarkets';
 
 const PROVIDERS: Record<string, string> = {
     'projectx:GC': 'projectx',
@@ -36,6 +38,55 @@ describe('the market an account is armed on', () => {
     it('never hands one venue\'s account a market remembered under another venue', () => {
         const other = { symbol: 'capital:US100', timeframe: '5' };
         expect(marketForAccount(other, 'binance:BTCUSDT', 'projectx', providerOf)).toBeNull();
+    });
+});
+
+describe('a remembered contract the venue has stopped listing', () => {
+    /* The chart resolves a symbol by its prefix alone, so an expired contract still reads as
+     * this venue's — only the venue can say it is gone. */
+    const byPrefix = (symbol: string): string | null => symbol.split(':')[0] || null;
+    const expired = { symbol: 'projectx:NQU6', timeframe: '1' };
+    const listed = (symbols: string[]) => async (symbol: string): Promise<boolean> => symbols.includes(symbol);
+
+    it('gives way to the contract on screen', async () => {
+        expect(await servedMarketForAccount(expired, 'projectx:MNQZ7', 'projectx', byPrefix, listed(['projectx:MNQZ7'])))
+            .toEqual({ symbol: 'projectx:MNQZ7', timeframe: null });
+    });
+
+    it('asks when the chart is on another venue', async () => {
+        expect(await servedMarketForAccount(expired, 'binance:BTCUSDT', 'projectx', byPrefix, listed([]))).toBeNull();
+    });
+
+    it('is still brought back while the venue lists it', async () => {
+        expect(await servedMarketForAccount(expired, 'projectx:MNQZ7', 'projectx', byPrefix, listed(['projectx:NQU6'])))
+            .toEqual(expired);
+    });
+
+    it('does not ask the venue about a market remembered under another one', async () => {
+        const asked: string[] = [];
+        const other = { symbol: 'capital:US100', timeframe: '5' };
+        const served = async (symbol: string): Promise<boolean> => { asked.push(symbol); return true; };
+        expect(await servedMarketForAccount(other, 'projectx:MNQZ7', 'projectx', byPrefix, served))
+            .toEqual({ symbol: 'projectx:MNQZ7', timeframe: null });
+        expect(asked).toEqual([]);
+    });
+});
+
+describe('closing the app over what a real account holds', () => {
+    it('asks nothing when nothing is held', () => {
+        expect(closingQuestion([])).toBeNull();
+        expect(closingQuestion([{ account: 'ProjectX', ticker: 'NQZ6', positions: 0, orders: 0 }])).toBeNull();
+    });
+
+    it('names each account, what it holds, and what closing costs', () => {
+        const question = closingQuestion([
+            { account: 'EXPRESS-V2', ticker: 'MNQZ7', positions: 1, orders: 2 },
+            { account: 'Bot “Range”', ticker: 'US100', positions: 0, orders: 1 },
+            { account: 'Bybit', ticker: 'BTCUSDT', positions: 0, orders: 0 },
+        ]);
+        expect(question).toMatch(/^EXPRESS-V2: 1 open position and 2 working orders on MNQZ7\. Bot “Range”: 1 working order on US100\./);
+        expect(question).toMatch(/stay at the venue while Midorii is closed/);
+        expect(question).not.toMatch(/Bybit/);
     });
 });
 

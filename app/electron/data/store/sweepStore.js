@@ -22,6 +22,7 @@
 import { readFile, writeFile, rename, mkdir, readdir, unlink } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import { serialized } from './serializeWrite.js';
 
 /** Guards against a runaway loop filling the disk. */
 const MAX_SWEEPS = 500;
@@ -152,7 +153,7 @@ export async function loadSweep(dir, id) {
 }
 
 /** Stores a finished sweep and returns its summary. */
-export async function saveSweep(dir, sweep) {
+export const saveSweep = serialized(async function saveSweep(dir, sweep) {
   if (!sweep || typeof sweep !== 'object') throw new Error('saveSweep: a sweep object is required');
   if (!sweep.ranges || Object.keys(sweep.ranges).length === 0) {
     throw new Error('saveSweep: the sweep has no ranges');
@@ -184,20 +185,20 @@ export async function saveSweep(dir, sweep) {
 
   await writeAtomic(path.join(dir, INDEX_FILE), index);
   return summarize(stored);
-}
+});
 
 /** Removes one sweep and its index entry. Deleting what is not there is not an error. */
-export async function deleteSweep(dir, id) {
+export const deleteSweep = serialized(async function deleteSweep(dir, id) {
   const file = sweepFile(dir, id);
   if (existsSync(file)) await unlink(file);
 
   const index = (await listSweeps(dir)).filter((s) => s.id !== id);
   await writeAtomic(path.join(dir, INDEX_FILE), index);
   return true;
-}
+});
 
 /** Attaches or replaces the free-text note on a sweep. */
-export async function annotateSweep(dir, id, note) {
+export const annotateSweep = serialized(async function annotateSweep(dir, id, note) {
   const sweep = await loadSweep(dir, id);
   sweep.note = typeof note === 'string' ? note.slice(0, 2000) : '';
   await writeAtomic(sweepFile(dir, id), sweep);
@@ -205,4 +206,4 @@ export async function annotateSweep(dir, id, note) {
   const index = (await listSweeps(dir)).map((s) => (s.id === id ? { ...s, note: sweep.note } : s));
   await writeAtomic(path.join(dir, INDEX_FILE), index);
   return sweep.note;
-}
+});

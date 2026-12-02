@@ -17,7 +17,8 @@ import type { PaperSettings } from './paperSettings';
 import { bracketsOf, riskOf } from './paperSettings';
 import { sessionState } from './riskLimits';
 import { flattenAll, wireProp } from './propBand';
-import { mountAccountBand, type AccountBand } from './accountBand';
+import { mountAccountBand, mountBandMark, type AccountBand } from './accountBand';
+import { makeOverlayCard } from '../replay/overlayCards';
 import { installTradeHotkeys, loadHotkeys } from './hotkeys';
 import { historyStats } from './accountStats';
 import { wirePositionStyle } from './positionStyleSettings';
@@ -159,6 +160,7 @@ export function mountProjectXTrading(opts: ProjectXMountOptions): ProjectXMount 
          * one that knows what a fill realised on a contract. See projectxHistory.ts. */
         history: () => controller.history(),
         brackets: () => bracketsOf(opts.settings()),
+        trailing: true,
         tick: () => controller.dealing.tickSize,
         /* The ladder. Everything it draws comes off the same controller the ticket reads, so
          * the two can never disagree about what is open. */
@@ -347,6 +349,23 @@ export function mountProjectXTrading(opts: ProjectXMountOptions): ProjectXMount 
             },
         });
         band = mounted;
+        /* Which account this is, for while the band is put away — the same line the Capital.com
+         * band leaves, since an evaluation and a funded account are told apart by name alone. */
+        const mark = mountBandMark(cell, {
+            live: controller.isLive,
+            text: controller.isLive ? 'Funded · live' : controller.accountName,
+            title: 'Orders from this chart go to this ProjectX account. The account band is put away — '
+                + 'bring it back from the View menu in the corner, or from Settings → Customization.',
+        });
+        /* Draggable anywhere over the chart, closable, and switchable off — the same card the paper
+         * and Capital.com bands are. With nothing dragged the CSS holds it in the corner. */
+        const overlay = makeOverlayCard(cell, mounted.el, {
+            id: 'live',
+            onVisibility: (visible) => {
+                mark.hidden = visible;
+                quick?.reflow();
+            },
+        });
         /* Buy / size / Sell on the plot. Brackets go out as DISTANCES: the gateway takes them in
          * ticks from the fill, which is a distance, and a level handed to it would have to be
          * measured against a fill price that does not exist yet. */
@@ -356,10 +375,13 @@ export function mountProjectXTrading(opts: ProjectXMountOptions): ProjectXMount 
             brackets: 'distance',
             tick: () => controller.dealing.tickSize,
             pointValue: () => controller.pointValue(),
-            anchor: mounted.el,
+            // Under the band, or under the one line the band leaves behind.
+            anchor: () => (mounted.el.hidden ? mark : mounted.el),
         });
         quick = panel;
         return () => {
+            overlay.destroy();
+            mark.remove();
             panel.destroy();
             mounted.destroy();
             if (band === mounted) band = null;

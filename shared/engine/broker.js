@@ -957,23 +957,30 @@ export class Broker {
 
       if (triggered.length === 0) return;
 
-      if (resolution !== 'pessimistic' || triggered.length === 1) {
-        // No ambiguity to settle: a single trigger, or a sub-bar step whose own
-        // sequence already decided the order — execute everything this step
-        // makes fillable and loop back in case one of them just placed more.
-        for (const { order, price } of triggered) {
-          if (order.status !== 'pending') continue; // cancelled by an earlier fill
-          this._executeOrder(order, price, step, resolution);
-          referencePrice = price;
-        }
+      if (triggered.length === 1) {
+        // No ambiguity to settle. Loop back in case the fill just placed more.
+        this._executeOrder(triggered[0].order, triggered[0].price, step, resolution);
+        referencePrice = triggered[0].price;
         continue;
       }
 
-      /* Two or more orders triggering in the same step, pessimistic and genuinely
-       * ambiguous. Settle it against the position AS IT STANDS RIGHT NOW: the
-       * order that hurts fills first, never the one that helps — that is how a
-       * backtest starts flattering itself. Only the worst one fills; the loop
-       * comes back around to rank the rest against whatever it just did. */
+      /* Two or more orders triggering in the same step. What the step's first price
+       * already reached is not ambiguous: it happened before anything the high or the
+       * low did later, so it fills first. A market order, or a level the bar opened
+       * beyond, is such an order — and ranking it behind a stop the bar only touched
+       * afterwards would book a loss on a trade that had already ended. */
+      const known = triggered.find((t) => t.price === referencePrice);
+      if (known) {
+        this._executeOrder(known.order, known.price, step, resolution);
+        continue;
+      }
+
+      /* The rest is genuinely unordered — and that holds inside a one-minute bar exactly
+       * as it does inside a longer one: a bar says what was reached, not in which order.
+       * Settle it against the position AS IT STANDS RIGHT NOW: the order that hurts fills
+       * first, never the one that helps — that is how a backtest starts flattering itself.
+       * Only the worst one fills; the loop comes back around to rank the rest against
+       * whatever it just did. */
       triggered.sort((a, b) => this._adverseRank(b.order, b.price) - this._adverseRank(a.order, a.price));
       this._executeOrder(triggered[0].order, triggered[0].price, step, resolution);
       referencePrice = triggered[0].price;
@@ -1174,6 +1181,15 @@ export class Broker {
     position.stopLoss = stop;
     position.takeProfit = target;
     this._rememberRisk(position);
+
+    /* A stop asked to trail follows at the distance it was placed from the fill, from the fill
+     * on: the last price is still the step before, a price from before the trade existed. It
+     * waits for the next step, too — this one's high or low may have come before the fill. */
+    if (order.bracket.trailStop && stop != null) {
+      this.setTrailing(position, Math.abs(fill.price - stop));
+      position.trailing.extreme = fill.price;
+      position.trailing.from = fill.time;
+    }
   }
 
   /* ─── Positions ───────────────────────────────────────────────────────── */
@@ -1221,11 +1237,18 @@ export class Broker {
     return null;
   }
 
-  /** How much a reduceOnly order is allowed to close. */
+  /**
+   * How much a reduceOnly order is allowed to close.
+   *
+   * Nothing, where the position it reaches is on its own side: a buy cannot reduce a long,
+   * and letting it through would add to the trade under an order that promised only to
+   * take from it.
+   */
   _openSizeFor(order) {
     const signed = order.side === SIDE.BUY ? 1 : -1;
     const target = this._targetFor(order, signed);
-    return target ? Math.abs(target.size) : 0;
+    if (!target || Math.sign(target.size) === signed) return 0;
+    return Math.abs(target.size);
   }
 
   /** A fresh position from the fill that opened it. */
@@ -1394,9 +1417,17 @@ export class Broker {
       return pos;
     }
 
-    // Reducing or reversing.
+    /* Reducing or reversing.
+     *
+     * A fee belongs to the quantity it was paid for. The part being closed takes its share
+     * of what the position paid to get in and of what this fill costs; whatever stays open,
+     * or opens the other way, keeps the rest. Booking all of it on the closed trade leaves
+     * the account right and every trade wrong — the first too poor, the next for free. */
     const closing = Math.min(Math.abs(signed), Math.abs(pos.size));
-    pos.fees += fill.fee;
+    const entryShare = pos.fees * (closing / Math.abs(pos.size));
+    const exitShare = fill.fee * (closing / Math.abs(signed));
+    const kept = pos.fees - entryShare;
+    pos.fees = entryShare + exitShare;
     this._recordTrade(pos, fill, closing);
 
     const remaining = pos.size + signed;
@@ -1409,12 +1440,11 @@ export class Broker {
     if (Math.sign(remaining) !== Math.sign(pos.size)) {
       // Reversed: what is left opens a fresh position in the other direction.
       this._closePosition(pos);
-      // Fees up to here went with the closed trade, so the new one starts at 0.
-      return this._openPosition(fill, order, { fees: 0, size: Math.abs(remaining) });
+      return this._openPosition(fill, order, { fees: fill.fee - exitShare, size: Math.abs(remaining) });
     }
 
     pos.size = remaining;
-    pos.fees = 0; // fees up to here are settled with the closed trade
+    pos.fees = kept;
     this._resizeProtection(pos);
     return pos;
   }
@@ -1543,9 +1573,12 @@ export class Broker {
       }
 
       if (rules.trailAtR > 0 && !position.trailing && advanceR >= rules.trailAtR) {
-        /* From here, not from the whole excursion so far: `setTrailing` seeds the
-         * extreme with the last price, and `_trail` widens it with this step below. */
+        /* From this step's own extreme — the price that armed it. `setTrailing` seeds with
+         * the last price, which here is still the close of the step before: for a trade that
+         * opened inside this step that is a price from before it existed, and a stop trailed
+         * from it stands where the trade never traded. */
         this.setTrailing(position, rules.trailR * risk);
+        position.trailing.extreme = extreme;
       }
     }
   }
@@ -1554,6 +1587,7 @@ export class Broker {
     for (const position of [...this.positions]) {
       const trail = position.trailing;
       if (!trail) continue;
+      if (trail.from != null && step.time <= trail.from) continue;
 
       const long = position.size > 0;
       const extreme = long
@@ -1675,6 +1709,10 @@ export class Broker {
 function validateBracket(bracket) {
   if (typeof bracket !== 'object') {
     throw new Error(`placeOrder: bracket must be an object, got ${typeof bracket}`);
+  }
+
+  if (bracket.trailStop && bracket.stopLoss == null && bracket.stopDistance == null) {
+    throw new Error('placeOrder: a trailing stop needs a stop to trail — give stopLoss or stopDistance');
   }
 
   const legs = [

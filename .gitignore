@@ -16,3 +16,6 @@ MarketData/
 Fertig eingerichtet. Zusammenfassun.txt
 
 app/search-dist/
+
+# Python bytecode the Kronos worker leaves beside its script.
+__pycache__/

@@ -189,7 +189,8 @@ type SignalMode = 'both' | 'signal' | 'confirm';
 
 /** What the strategy remembers between bars: the bar the open position comes off on. */
 interface OpenTrade {
-    exitIndex: number;
+    /** When to order the close — the open of the bar before the window's last one. */
+    exitAt: number;
 }
 
 function numberOf(params: StrategyParams, key: string): number {
@@ -306,7 +307,7 @@ export const INTRADAY_MOMENTUM_STRATEGY: StrategySpec = {
             onBar(ctx) {
                 const open = ctx.state.trade as OpenTrade | undefined;
                 if (open) {
-                    if (ctx.index < open.exitIndex) return;
+                    if (ctx.time < open.exitAt) return;
                     /* Ordered one bar before the window ends so it fills on the last one — an
                      * order never fills on the bar that placed it, and a close asked for on the
                      * final bar would fill tomorrow. A stop may already have ended the trade. */
@@ -320,8 +321,10 @@ export const INTRADAY_MOMENTUM_STRATEGY: StrategySpec = {
 
                 /* The window has to hold at least two bars: one to open the position on and a
                  * later one to close it. A single-bar window would leave a position that
-                 * nothing in this day could exit. */
-                if (day.tradeEndIndex <= day.tradeStartIndex) return;
+                 * nothing in this day could exit. Read off the clock rather than off where the
+                 * bars run out — on the bar this is decided on, the window has not begun. */
+                const exitAt = day.windowEnd - 2 * day.stepMs;
+                if (exitAt <= ctx.time) return;
 
                 const direction = directionOf(day, mode);
                 if (direction == null) return;
@@ -360,7 +363,7 @@ export const INTRADAY_MOMENTUM_STRATEGY: StrategySpec = {
                     bracket: stopDistance == null ? null : { stopDistance },
                     tag: day.day,
                 });
-                ctx.state.trade = { exitIndex: day.tradeEndIndex - 1 } satisfies OpenTrade;
+                ctx.state.trade = { exitAt } satisfies OpenTrade;
             },
         };
     },

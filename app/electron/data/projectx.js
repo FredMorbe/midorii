@@ -50,6 +50,46 @@ const WS_RECONNECT_MS = 2_000;
 const WS_RECONNECT_MAX_MS = 30_000;
 /** SignalR frames its records with this byte rather than with newlines. */
 const SEP = '\x1e';
+/** How long one REST call may go unanswered. Without it a stalled login is waited on by
+ *  every later call — an order and a close among them — for as long as the socket stays up. */
+const REQUEST_TIMEOUT_MS = 15_000;
+/** How often a hub is pinged. SignalR's own client interval: a server that hears nothing
+ *  from a client for twice this long drops the connection. */
+const HUB_PING_MS = 15_000;
+/** How long a hub may say nothing at all — it pings too — before the socket is given up on.
+ *  A machine that slept or a route that went away closes nothing, so no `onclose` arrives. */
+const HUB_SILENCE_MS = 45_000;
+/** How long a socket may stay open without the hub answering the handshake. */
+const HUB_OPEN_TIMEOUT_MS = 15_000;
+
+/** A fresh deadline for one request. */
+function deadline() {
+  return AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+}
+
+/**
+ * Keep one hub socket alive, and notice when it has died without saying so.
+ *
+ * `lost` is called once, when nothing has been heard for {@link HUB_SILENCE_MS}. `heard` is
+ * for every frame that arrives, the hub's own pings included.
+ */
+function keepAlive(socket, lost) {
+  let heardAt = Date.now();
+  const timer = setInterval(() => {
+    if (Date.now() - heardAt > HUB_SILENCE_MS) {
+      clearInterval(timer);
+      lost();
+      return;
+    }
+    sendTo(socket, { type: 6 });
+  }, HUB_PING_MS);
+  // A heartbeat alone must not keep the process alive.
+  timer.unref?.();
+  return {
+    heard() { heardAt = Date.now(); },
+    stop() { clearInterval(timer); },
+  };
+}
 
 /**
  * A record of what crossed the wire — off unless `MIDORII_PROJECTX_LOG` names a file.
@@ -139,10 +179,13 @@ export function configureProjectX(next) {
   accountId = Number.isFinite(next?.accountId) ? Number(next.accountId) : null;
   token = null;
   tokenIssuedAt = 0;
+  /* A login still in flight belongs to the previous key. It is not waited on by anything
+   * that starts now, and {@link login} discards what it brings back. */
+  loginPromise = null;
   /* Every forming bar is dropped, though the subscriptions that built them stay. A bar
    * half-built under one account is not the same bar under another — the simulated and
    * live sides are separate books — and carrying it across a switch would splice two
-   * markets into one candle. Cleared, each feed re-seeds from REST on the next tick.
+   * markets into one candle. Cleared, each feed is read again from REST once the stream is back.
    * The accumulated quotes go for the same reason: a stale bid folded under a delta from
    * the other book would read as a current one. */
   for (const feed of barFeeds.values()) feed.bar = null;
@@ -191,13 +234,23 @@ function loginFailure(json, status) {
     : `ProjectX refused the connection (HTTP ${status}).`);
 }
 
+/** What a call says when the credentials were replaced while it was waiting. */
+function credentialsChanged() {
+  return new Error('The ProjectX connection changed while this was being sent — nothing was done. Try again.');
+}
+
 async function login() {
-  const res = await fetch(`${creds.base}/api/Auth/loginKey`, {
+  /* Whose login this is. The answer can arrive after the credentials were replaced, and a
+   * token issued to the previous key must not become the session of the new one. */
+  const mine = creds;
+  const res = await fetch(`${mine.base}/api/Auth/loginKey`, {
+    signal: deadline(),
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'text/plain' },
-    body: JSON.stringify({ userName: creds.userName, apiKey: creds.apiKey }),
+    body: JSON.stringify({ userName: mine.userName, apiKey: mine.apiKey }),
   });
   const json = await res.json().catch(() => null);
+  if (creds !== mine) throw credentialsChanged();
   wire('session', { status: res.status, success: json?.success ?? null, errorCode: json?.errorCode ?? null });
   /* The gateway answers 200 on a REFUSED login and says so in the body, so the status
    * alone proves nothing — the token is the only evidence that this worked. */
@@ -209,7 +262,10 @@ async function login() {
 async function ensureSession() {
   if (!creds) throw new Error('ProjectX is not connected — add the account under Settings → Broker connection.');
   if (token && Date.now() - tokenIssuedAt < 24 * 60 * 60_000 - SESSION_MARGIN_MS) return;
-  if (!loginPromise) loginPromise = login().finally(() => { loginPromise = null; });
+  if (!loginPromise) {
+    const pending = login().finally(() => { if (loginPromise === pending) loginPromise = null; });
+    loginPromise = pending;
+  }
   return loginPromise;
 }
 
@@ -223,8 +279,11 @@ async function ensureSession() {
  */
 async function authedPost(pathname, body) {
   const startedAt = Date.now();
+  const mine = creds;
   await ensureSession();
+  if (creds !== mine) throw credentialsChanged();
   const attempt = () => fetch(`${creds.base}${pathname}`, {
+    signal: deadline(),
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -241,6 +300,9 @@ async function authedPost(pathname, body) {
   }
   const json = await res.json().catch(() => null);
   wire('rest', { path: pathname, status: res.status, ms: Date.now() - startedAt, success: json?.success ?? null, errorCode: json?.errorCode ?? null });
+  if (res.status === 429) {
+    throw new Error('ProjectX is turning requests away for the moment — too many requests. It recovers by itself within a minute.');
+  }
   if (!res.ok) throw new Error(`ProjectX ${pathname} HTTP ${res.status}`);
   /* `success:false` with a 200 is how this gateway reports a refusal — an unchecked
    * caller would read `bars: null` as "no bars" and chart an empty market. */
@@ -368,17 +430,37 @@ function orderFailure(json, what) {
 /** POST an instruction, and read the venue's verdict rather than the HTTP status. */
 async function instruct(pathname, body, what) {
   const startedAt = Date.now();
+  const mine = creds;
   await ensureSession();
-  const res = await fetch(`${creds.base}${pathname}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'text/plain', Authorization: `Bearer ${token}` },
-    body: JSON.stringify(body),
-  });
+  /* An instruction is addressed to an account id that belongs to one key. Sent under
+   * another, it would at best be refused and at worst reach a different book. */
+  if (creds !== mine) throw credentialsChanged();
+  let res;
+  try {
+    res = await fetch(`${creds.base}${pathname}`, {
+      signal: deadline(),
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/plain', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    wire('order', { path: pathname, ms: Date.now() - startedAt, body, error: e?.name ?? 'Error' });
+    /* No answer is not a refusal. The instruction left, and the venue may have acted on it —
+     * so it is reported as its own thing, and never sent again from here. */
+    if (e?.name === 'TimeoutError') {
+      throw new Error(`ProjectX did not answer within ${REQUEST_TIMEOUT_MS / 1000}s when asked to ${what}. `
+        + 'The instruction may still have arrived — check the account before sending it again.', { cause: e });
+    }
+    throw e;
+  }
   const json = await res.json().catch(() => null);
   wire('order', { path: pathname, status: res.status, ms: Date.now() - startedAt, body, success: json?.success ?? null, errorCode: json?.errorCode ?? null });
   /* Deliberately NOT retried on a 401, unlike a read. A timed-out or rejected order may
    * still have been delivered, and sending it again is how an account ends up with two
    * positions where somebody asked for one. */
+  /* The session is gone, so the next call signs in again — this instruction still is not
+   * repeated, and is reported as the refusal it was. */
+  if (res.status === 401) token = null;
   if (!res.ok || json?.success === false) throw orderFailure(json, what);
   return json;
 }
@@ -702,6 +784,7 @@ export async function projectXBars(contractId, timeframe, { from, to, limit } = 
 async function negotiate(hubUrl, label) {
   await ensureSession();
   const res = await fetch(`${hubUrl}/negotiate?negotiateVersion=1`, {
+    signal: deadline(),
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
   });
@@ -799,6 +882,38 @@ async function ensureStream() {
       const socket = new WebSocket(url);
       let settled = false;
       let handshakeDone = false;
+      let alive = null;
+      /* Set once this socket is finished with, whichever way that came about. A socket given
+       * up on for silence may still close, or even speak, later — and by then another one is
+       * carrying the feed, so neither may be acted on a second time. */
+      let ended = false;
+      /* Given up on without a close. Nothing it says afterwards is taken. */
+      let lost = false;
+      const end = (reason) => {
+        if (ended) return;
+        ended = true;
+        clearTimeout(opening);
+        alive?.stop();
+        /* Only while this is still the socket in use: a close can arrive after its replacement
+         * is up, and must not take that one's subscriptions for its own. */
+        if (ws === socket) {
+          ws = null;
+          streamed.clear();
+          /* What trades from here until the stream is back is not folded into any bar. */
+          for (const feed of barFeeds.values()) feed.stale = true;
+        }
+        if (!settled) { settled = true; reject(new Error(reason)); }
+        scheduleReconnect();
+      };
+      const giveUp = (reason) => {
+        wire('hub.lost', { reason });
+        lost = true;
+        end(reason);
+        try { socket.close(); } catch { /* it is finished with either way */ }
+      };
+      const opening = setTimeout(() => {
+        if (!handshakeDone) giveUp('ProjectX hub did not answer the handshake');
+      }, HUB_OPEN_TIMEOUT_MS);
 
       socket.onopen = () => {
         /* Not resolved yet: an open socket is not a usable one until the handshake is
@@ -806,6 +921,8 @@ async function ensureStream() {
         socket.send(`${JSON.stringify({ protocol: 'json', version: 1 })}${SEP}`);
       };
       socket.onmessage = (ev) => {
+        if (lost) return;
+        alive?.heard();
         const raw = typeof ev.data === 'string' ? ev.data : String(ev.data);
         for (const part of raw.split(SEP)) {
           if (!part) continue;
@@ -820,13 +937,16 @@ async function ensureStream() {
               return;
             }
             settled = true;
+            clearTimeout(opening);
             ws = socket;
             streamed.clear();
+            alive = keepAlive(socket, () => giveUp('ProjectX hub went silent'));
             // Back to the short wait: the next drop is a fresh outage, not this one continuing.
             wsReconnectDelay = WS_RECONNECT_MS;
             wire('hub.handshake', { ok: true });
             // Re-subscribe everything — a fresh socket remembers nothing.
             for (const id of activeContracts()) streamContract(id);
+            reseedAfterGap();
             resolve();
             continue;
           }
@@ -834,12 +954,7 @@ async function ensureStream() {
         }
       };
       socket.onerror = () => { try { socket.close(); } catch { /* onclose follows */ } };
-      socket.onclose = () => {
-        ws = null;
-        streamed.clear();
-        if (!settled) { settled = true; reject(new Error('ProjectX hub closed before it opened')); }
-        scheduleReconnect();
-      };
+      socket.onclose = () => end('ProjectX hub closed before it opened');
     });
   })().finally(() => { wsConnectPromise = null; });
   return wsConnectPromise;
@@ -1015,11 +1130,39 @@ async function ensureUserStream() {
       const socket = new WebSocket(url);
       let settled = false;
       let handshakeDone = false;
+      let alive = null;
+      // The market socket's own arrangement, for the same reasons — see ensureStream.
+      let ended = false;
+      /* Given up on without a close. Nothing it says afterwards is taken. */
+      let lost = false;
+      const end = (reason) => {
+        if (ended) return;
+        ended = true;
+        clearTimeout(opening);
+        alive?.stop();
+        if (userWs === socket) { userWs = null; userSubscribedTo = null; }
+        if (!settled) { settled = true; reject(new Error(reason)); }
+        /* Reopened only while somebody is still listening. A controller that has been taken
+         * off the chart is not waiting for a fill, and a socket nobody reads is a session
+         * held open for nothing. */
+        scheduleUserReconnect();
+      };
+      const giveUp = (reason) => {
+        wire('user.lost', { reason });
+        lost = true;
+        end(reason);
+        try { socket.close(); } catch { /* it is finished with either way */ }
+      };
+      const opening = setTimeout(() => {
+        if (!handshakeDone) giveUp('ProjectX user hub did not answer the handshake');
+      }, HUB_OPEN_TIMEOUT_MS);
 
       socket.onopen = () => {
         socket.send(`${JSON.stringify({ protocol: 'json', version: 1 })}${SEP}`);
       };
       socket.onmessage = (ev) => {
+        if (lost) return;
+        alive?.heard();
         const raw = typeof ev.data === 'string' ? ev.data : String(ev.data);
         for (const part of raw.split(SEP)) {
           if (!part) continue;
@@ -1034,8 +1177,10 @@ async function ensureUserStream() {
               return;
             }
             settled = true;
+            clearTimeout(opening);
             userWs = socket;
             userSubscribedTo = null;   // a fresh socket remembers nothing
+            alive = keepAlive(socket, () => giveUp('ProjectX user hub went silent'));
             // Back to the short wait: the next drop is a fresh outage, not this one continuing.
             userReconnectDelay = WS_RECONNECT_MS;
             wire('user.handshake', { ok: true });
@@ -1047,15 +1192,7 @@ async function ensureUserStream() {
         }
       };
       socket.onerror = () => { try { socket.close(); } catch { /* onclose follows */ } };
-      socket.onclose = () => {
-        userWs = null;
-        userSubscribedTo = null;
-        if (!settled) { settled = true; reject(new Error('ProjectX user hub closed before it opened')); }
-        /* Reopened only while somebody is still listening. A controller that has been taken
-         * off the chart is not waiting for a fill, and a socket nobody reads is a session
-         * held open for nothing. */
-        scheduleUserReconnect();
-      };
+      socket.onclose = () => end('ProjectX user hub closed before it opened');
     });
   })().finally(() => { userConnectPromise = null; });
   return userConnectPromise;
@@ -1088,9 +1225,47 @@ export async function projectXSubscribeUser(handler) {
 
 // ── Tick → bar aggregation ──────────────────────────────────────────────────
 
-/** The open time of the bucket `time` falls in, for a bar spanning `tfMs`. */
-function bucketOf(time, tfMs) {
-  return Math.floor(time / tfMs) * tfMs;
+/**
+ * The open time of the bucket `time` falls in, for a bar spanning `tfMs`.
+ *
+ * Counted from `anchor`, an open time the venue itself gave. Minutes and hours fall on the
+ * same grid whatever they are counted from, but a daily bar opens with the session and a
+ * weekly one with the week — counted from 1970 they would open at midnight UTC and on a
+ * Thursday, beside the venue's own bar rather than on it.
+ */
+function bucketOf(time, tfMs, anchor = 0) {
+  return anchor + Math.floor((time - anchor) / tfMs) * tfMs;
+}
+
+/**
+ * Read the bar that is forming now into a feed, and take the venue's bar boundary from it.
+ *
+ * Does nothing where the newest bar the venue has is one that already closed: that says
+ * nothing about the one forming now. A bar the feed has been building meanwhile keeps its
+ * own close, which is newer than the one read here, and gains whatever range it missed.
+ */
+async function seedFeed(contractId, timeframe, feed) {
+  const recent = await projectXBars(contractId, timeframe, { limit: 2 });
+  const last = recent[recent.length - 1];
+  const now = Date.now();
+  if (!last || !(last.time <= now && now < last.time + feed.tfMs)) return;
+  feed.anchor = last.time;
+  const live = feed.bar;
+  feed.bar = live && live.time === last.time
+    ? { ...last, high: Math.max(last.high, live.high), low: Math.min(last.low, live.low), close: live.close }
+    : { ...last };
+}
+
+/** Seed every feed that lost its stream, now that there is one again. */
+function reseedAfterGap() {
+  for (const [key, feed] of barFeeds) {
+    if (!feed.stale) continue;
+    feed.stale = false;
+    const at = key.lastIndexOf(':');
+    seedFeed(key.slice(0, at), key.slice(at + 1), feed).catch((e) => {
+      console.warn(`[midorii] ProjectX could not re-read the forming bar for ${key} — ${e instanceof Error ? e.message : String(e)}`);
+    });
+  }
 }
 
 /**
@@ -1109,7 +1284,7 @@ function foldTrade(contractId, trade) {
 
   for (const [key, feed] of barFeeds) {
     if (key.slice(0, key.lastIndexOf(':')) !== contractId) continue;
-    const open = bucketOf(at, feed.tfMs);
+    const open = bucketOf(at, feed.tfMs, feed.anchor);
 
     /* A print older than the bar being built belongs to a bar already emitted. Rewriting
      * history from a late tick would make the chart flicker backwards, so it is dropped —
@@ -1142,14 +1317,12 @@ export async function projectXSubscribe(contractId, timeframe, cb) {
 
   let feed = barFeeds.get(key);
   if (!feed) {
-    feed = { bar: null, tfMs: ms, listeners: new Set() };
+    feed = { bar: null, tfMs: ms, anchor: 0, stale: false, listeners: new Set() };
     barFeeds.set(key, feed);
     /* Seeded once per feed rather than per listener — a second pane on the same
      * instrument joins the bar already being built. */
     try {
-      const recent = await projectXBars(contractId, timeframe, { limit: 2 });
-      const last = recent[recent.length - 1];
-      if (last && last.time === bucketOf(Date.now(), ms)) feed.bar = { ...last };
+      await seedFeed(contractId, timeframe, feed);
     } catch (e) {
       /* Reported, not thrown: a seed that fails costs one imperfect bar, and refusing the
        * subscription over it would cost the whole live chart. */
@@ -1243,6 +1416,7 @@ function unstreamIfIdle(contractId) {
 export async function projectXProbe({ userName, apiKey, base, live } = {}) {
   const endpoint = base || DEFAULT_BASE;
   const res = await fetch(`${endpoint}/api/Auth/loginKey`, {
+    signal: deadline(),
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'text/plain' },
     body: JSON.stringify({ userName, apiKey }),
@@ -1251,6 +1425,7 @@ export async function projectXProbe({ userName, apiKey, base, live } = {}) {
   if (!res.ok || !json?.token) throw loginFailure(json, res.status);
 
   const accountsRes = await fetch(`${endpoint}/api/Account/search`, {
+    signal: deadline(),
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'text/plain', Authorization: `Bearer ${json.token}` },
     body: JSON.stringify({ onlyActiveAccounts: true }),

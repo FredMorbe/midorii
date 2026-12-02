@@ -76,7 +76,9 @@ function preset(timeframe: '1' | '3', compression: number): StrategySpec {
                     const units = Math.floor((raw / sizing.pointValue + step * 1e-9) / step) * step;
                     const desired = params.riskMode === 'fixed' ? Number(params.riskValue) : ctx.equity * Number(params.riskValue) / 100;
                     if (units < minimum || Math.abs(units * sizing.pointValue * distance - desired) > 1e-6) return;
-                    ctx.order({ side: setup.direction === 'bull' ? 'buy' : 'sell', type: 'market', size: units,
+                    /* Handed over in price units, like every strategy: the account turns them back into
+                     * exactly these whole contracts at the point value. */
+                    ctx.order({ side: setup.direction === 'bull' ? 'buy' : 'sell', type: 'market', size: units * sizing.pointValue,
                         bracket: { stopDistance: distance, targetDistance: distance * Number(params.rrr) },
                         tag: `amd-wick:${setup.time}` });
                 },

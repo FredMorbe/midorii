@@ -1,4 +1,5 @@
 import type { SearchJob, SearchRequest, SearchResult, SearchReview } from './backtest/searchTypes';
+import type { KronosForecastRequest, KronosForecastResult } from './forecast/kronosTypes';
 import type { RuleStrategy } from '../../shared/strategies/rules.js';
 export {};
 
@@ -1080,6 +1081,12 @@ declare global {
                 close(): void;
                 /** Tell the main process that asynchronous shutdown work has finished. */
                 readyToClose(): void;
+                /** The person is being asked about the close; the main process stops waiting on a timer. */
+                askingBeforeClose(): void;
+                /** They said yes. Shutdown work follows, then {@link readyToClose}. */
+                confirmClose(): void;
+                /** They said no. The window stays open and the next close asks again. */
+                cancelClose(): void;
                 /** Fires for the title-bar button, Alt+F4, and application shutdown. */
                 onCloseRequested(handler: () => void): () => void;
                 isMaximized(): Promise<boolean>;
@@ -1142,6 +1149,8 @@ declare global {
             recorder: {
                 status(): Promise<MidoriRecorderStatus>;
                 setEnabled(enabled: boolean): Promise<MidoriRecorderStatus>;
+                /** Remove one contract's recorded tape. Its candles stay in the data library. */
+                delete(name: string): Promise<MidoriRecorderStatus>;
             };
             /** What the recorder kept, for a replay to play. Oldest first. */
             ticks: {
@@ -1215,6 +1224,10 @@ declare global {
                 results(request: { id: string; datasetIndex: number; metric: string; minTrades: number }): Promise<{ count: number; rows: SearchResult[] }>;
                 export(request: { id: string; format: 'csv' | 'jsonl' }): Promise<{ file: string; bytes: number } | null>;
                 review(request: { id: string; index: number; period?: 'train' | 'validation' | 'holdout' }): Promise<SearchReview>;
+            };
+            /** Sampled price paths from the local forecast worker. */
+            forecast: {
+                kronos(request: KronosForecastRequest): Promise<KronosForecastResult>;
             };
             sweep: {
                 save(request: Record<string, unknown>): Promise<MidoriSweepSummary>;

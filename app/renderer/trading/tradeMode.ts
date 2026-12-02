@@ -22,7 +22,9 @@ import { PROJECTX_ACCENT, mountProjectXTrading, type ProjectXMount } from './pro
 import type { ProjectXDealing } from '../providers/ProjectXProvider';
 import type { MidoriProjectXAccount } from '../midori';
 import { formatMoney } from '../format';
-import { leftArmedMarket, leftBehindNotice, loadAccountMarket, marketForAccount, saveAccountMarket } from './accountMarkets';
+import {
+    leftArmedMarket, leftBehindNotice, loadAccountMarket, marketForAccount, saveAccountMarket, servedMarketForAccount,
+} from './accountMarkets';
 
 /**
  * The Trade menu — which broker, if any, the app is trading through.
@@ -88,6 +90,8 @@ export interface TradeModeHandle {
     readonly account: PaperAccount | null;
     /** Current facts for the app-level account strip. */
     summary(): TradeAccountSummary;
+    /** What the armed venue account holds on the market it is armed on, or null on paper or off. */
+    held(): { account: string; ticker: string; positions: number; orders: number } | null;
     /** Open the same account menu as the chart action, anchored to the app title bar. */
     openAccountMenu(trigger: HTMLElement): void;
     /** Put the account down and take the trading UI off — what Just Watching does. */
@@ -312,13 +316,18 @@ export function installTradeMenu(opts: TradeModeOptions): TradeModeHandle {
      * venue alone. Not on a resume (`ask` false): a dialog nobody asked for at startup is
      * worse than the chart staying on Just Watching.
      */
-    async function marketFor(account: string, provider: string, ask: boolean): Promise<{ symbol: string; timeframe: string | null } | null> {
-        const choice = marketForAccount(
-            loadAccountMarket(account),
-            ws.chart.market.symbol ?? '',
-            provider,
-            (symbol) => ws.chart.data.resolve(symbol)?.provider ?? null,
-        );
+    async function marketFor(
+        account: string,
+        provider: string,
+        ask: boolean,
+        /** Whether the venue still lists a remembered market — for one whose contracts expire. */
+        served?: (symbol: string) => Promise<boolean>,
+    ): Promise<{ symbol: string; timeframe: string | null } | null> {
+        const providerOf = (symbol: string): string | null => ws.chart.data.resolve(symbol)?.provider ?? null;
+        const onScreen = ws.chart.market.symbol ?? '';
+        const choice = served
+            ? await servedMarketForAccount(loadAccountMarket(account), onScreen, provider, providerOf, served)
+            : marketForAccount(loadAccountMarket(account), onScreen, provider, providerOf);
         if (choice || !ask) return choice;
         const picked = await ws.pickSymbol({ providers: [provider] });
         return picked ? { symbol: picked, timeframe: null } : null;
@@ -553,7 +562,10 @@ export function installTradeMenu(opts: TradeModeOptions): TradeModeHandle {
                 return;
             }
             const accountKey = `projectx:${accountId}`;
-            const market = await marketFor(accountKey, 'projectx', ask);
+            const market = await marketFor(accountKey, 'projectx', ask, async (symbol) => {
+                const listed = await ws.chart.data.symbolInfo(symbol);
+                return !!(listed as { dealing?: ProjectXDealing } | undefined)?.dealing?.contractId;
+            });
             const resolved = market ? ws.chart.data.resolve(market.symbol) : null;
             if (!market || resolved?.provider !== 'projectx') {
                 // A dismissed symbol search is already an answer; only a resume has nobody to ask.
@@ -1197,6 +1209,16 @@ export function installTradeMenu(opts: TradeModeOptions): TradeModeHandle {
             return paper;
         },
         summary,
+        held(): { account: string; ticker: string; positions: number; orders: number } | null {
+            const venue = live ?? projectx ?? bybit ?? spot;
+            if (!venue) return null;
+            return {
+                account: summary().label,
+                ticker: armed?.on?.ticker ?? armedSymbol ?? '',
+                positions: venue.positions().length,
+                orders: venue.orders().length,
+            };
+        },
         openAccountMenu,
         get settings(): PaperSettings {
             return settings;

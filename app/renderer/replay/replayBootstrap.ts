@@ -428,6 +428,7 @@ function showTicket(
         /* Read fresh, like the settings they come from: the dialog changes them while the panel is
          * on screen, and a ticket bracketed by last week's numbers is worse than one bracketed by none. */
         brackets: () => habits.get().brackets,
+        trailing: true,
         quickSizes: () => habits.get().quickSizes,
         onQuickSizes: (next) => habits.set({ ...habits.get(), quickSizes: next }),
         sizing: () => habits.get().sizing,

@@ -4,6 +4,31 @@ The Midorii desktop app puts the [workspace](workspace.md) in a window and adds 
 use every day around it: a watchlist, a command palette, saved layouts, and alerts. This page
 describes those. Everything here is kept on your machine.
 
+## Starting and closing the app
+
+Start Midorii with `start.bat` on Windows, or with `npm run app` on any platform. To run the
+production build instead of the live-reload version, use `start.bat /build` or
+`npm run start:build`.
+
+Only one copy of Midorii runs at a time. Starting it again brings the open window forward
+instead of opening a second copy on the same data.
+
+When you close the window while a real account still holds a position or a working order,
+Midorii first says what is held and on which market. This covers the account armed on the
+chart and every bot on a real account. Choose **Cancel** to keep the app open. A position
+stays at the venue while the app is closed, but nothing manages it then: a stop or target
+left over after its position closes is not removed, and a bot does not trade its exits. A
+paper account is not asked about, because it comes back as you left it.
+
+## Where your data is kept
+
+Market data, runs, sessions, bots, alerts, and broker credentials are stored in the app's data
+folder, outside the checkout: `%APPDATA%\project-midori` on Windows. Broker credentials are
+encrypted by the operating system.
+
+If something fails in the background, Midorii appends it to `logs/errors.log` in that folder.
+Include the last entries when you report a problem.
+
 ## The command palette
 
 Press **Ctrl+K** (**Cmd+K** on macOS) to open the palette, then type to filter. It lists:
@@ -34,10 +59,16 @@ the panel says so instead of switching the market.
 
 ## Layouts
 
-A layout is the whole Chart tab: the grid, every chart's market and timeframe, its indicators,
-and its drawings. Open **Layouts** in the chart's top bar to save the current arrangement under
-a name, load a saved one, or delete it with the trash button on its row. The command palette
-offers the same actions.
+A layout is the whole Chart tab: the grid, every chart's market, timeframe and style, its
+colours and chart settings, its indicators, and its drawings.
+
+Press the **Save** button beside **Layouts** in the chart's top bar, or **Ctrl+S** (**Cmd+S**
+on macOS), to save the chart over the layout you are on. The first time, it asks for a name;
+after that it saves without asking, and its tooltip names the layout it writes to.
+
+Open **Layouts** to load a saved layout, to save a copy under a new name with **Save as new
+layout…**, or to delete one with the trash button on its row. The layout you are on is marked
+with ✓. The command palette offers the same actions.
 
 Loading a layout replaces the charts. The app's own overlays, such as the account card and the
 alert lines, are not part of a layout and stay as they are. An open paper position stays open.
@@ -46,6 +77,25 @@ alert lines, are not part of a layout and stay as they are. An open paper positi
 
 The Watchlist and the Alerts panels can be open together. They sit next to each other and the
 chart makes room. Which panels are open is remembered, like the widths you drag.
+
+## Trading from the chart
+
+### The account band
+
+When an account is armed from the chart's **Trade** menu, a band on the chart shows its
+figures: equity, and on an account with limits the distance to the maximum and daily loss
+limits and the goal. Drag the band anywhere over the chart; it stays where you put it. Its
+close button puts it away, and the **View** menu in the chart's top-right corner brings it back.
+While a venue account's band is away, the account's name stays in the corner.
+
+### Trailing the stop
+
+In the order ticket beside the chart, switch on **Trail the stop** under the stop loss. Once the
+order fills, the stop follows the price at the distance you placed it from the fill, and never
+moves back. Until the fill it is an ordinary stop, so the position is protected from the first
+moment. On Capital.com and ProjectX the stop becomes the venue's own trailing stop as soon as the
+filled position shows it. The switch is offered on the paper account, in replay, on Capital.com
+and on ProjectX, and it stays on until you switch it off.
 
 ## Alerts
 

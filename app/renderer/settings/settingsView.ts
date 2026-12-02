@@ -400,12 +400,39 @@ export function mountSettingsView(host: HTMLElement, opts: SettingsViewOptions):
                         .then(render)
                         .catch((err: unknown) => { listing.textContent = err instanceof Error ? err.message : String(err); });
                 }),
+                ...status.recordings.map(recordingRow),
                 listing,
             );
             const total = status.recordings.reduce((sum, r) => sum + r.bytes, 0);
             listing.textContent = status.recordings.length === 0
                 ? 'Nothing recorded yet.'
-                : `${status.recordings.map((r) => `${r.name}: ${r.days.length} ${r.days.length === 1 ? 'day' : 'days'}`).join(' · ')} — ${(total / 1_048_576).toFixed(1)} MB in all.`;
+                : `${(total / 1_048_576).toFixed(1)} MB in all. Removing a recording removes its tape; `
+                    + 'the candles built from it stay in the data library.';
+        };
+        /* One recording, with the way to be rid of it. Armed by a first press and taken by a
+         * second, like every other removal on this page: a day that was not recorded cannot be
+         * recorded later, so neither can one that was removed. */
+        const recordingRow = (recording: MidoriRecorderStatus['recordings'][number]): HTMLElement => {
+            const remove = button('Remove', 'danger');
+            remove.onclick = () => {
+                if (remove.dataset.armed !== '1') {
+                    remove.dataset.armed = '1';
+                    remove.textContent = 'Remove — click again';
+                    return;
+                }
+                void window.midori.recorder.delete(recording.name)
+                    .then(render)
+                    .catch((err: unknown) => { listing.textContent = err instanceof Error ? err.message : String(err); });
+            };
+            remove.onmouseleave = () => {
+                remove.dataset.armed = '0';
+                remove.textContent = 'Remove';
+            };
+            const days = recording.days.length;
+            return fieldRow({
+                label: recording.name,
+                control: [value(`${days} ${days === 1 ? 'day' : 'days'} · ${(recording.bytes / 1_048_576).toFixed(1)} MB`), remove],
+            });
         };
         void window.midori.recorder.status()
             .then(render)

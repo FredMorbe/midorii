@@ -145,6 +145,16 @@ export function runBacktest({
   const step = stepMs ?? inferStepMs(bars);
   const subBarsFor = makeSubBarLookup(bars, baseBars, step);
 
+  /* A strategy sizes in price units — what one point of price is worth per unit — which on a
+   * contract worth `pointValue` per point is that many times the contracts. Converted here, at
+   * the one seam between strategy and account, the same way a running bot converts them (see
+   * app/renderer/bot/botContext.ts): left unconverted, every futures backtest risked its whole
+   * point value times what the strategy was sized for. What the strategy is shown back is in its
+   * own units again. */
+  const pointValue = broker.pointValue;
+  const sent = (size) => (pointValue === 1 || typeof size !== 'number' ? size : size / pointValue);
+  const shown = (item) => (item == null || pointValue === 1 ? item : { ...item, size: item.size * pointValue });
+
   const ctx = {
     /* The bar just closed. Prices are read from it — `ctx.bar.close` — because `ctx.close()`
      * is the method that closes a position. One name cannot mean both a price and an action. */
@@ -187,23 +197,23 @@ export function runBacktest({
       return byBar[i] ?? EMPTY;
     },
 
-    get position() { return broker.position; },
-    get positions() { return broker.positions; },
+    get position() { return shown(broker.position); },
+    get positions() { return broker.positions.map(shown); },
     get balance() { return broker.balance; },
     get equity() { return broker.equity; },
     get isFlat() { return broker.isFlat; },
-    get pendingOrders() { return broker.pending; },
+    get pendingOrders() { return broker.pending.map(shown); },
 
     params: strategy.params ?? {},
 
     buy(spec = {}) {
-      return broker.submitEntry({ side: SIDE.BUY, ...spec });
+      return broker.submitEntry({ side: SIDE.BUY, ...spec, size: sent(spec.size) });
     },
     sell(spec = {}) {
-      return broker.submitEntry({ side: SIDE.SELL, ...spec });
+      return broker.submitEntry({ side: SIDE.SELL, ...spec, size: sent(spec.size) });
     },
     order(spec) {
-      return broker.placeOrder(spec);
+      return broker.placeOrder({ ...spec, size: sent(spec.size) });
     },
     close(tag) {
       return broker.closePosition(tag);
@@ -246,7 +256,13 @@ export function runBacktest({
     equityCurve.push({ time: bar.time, equity, balance: broker.balance, drawdown });
   }
 
-  strategy.onFinish?.(ctx);
+  /* On the last bar that ran, where the loop left the index one past it: a hook that reads
+   * `ctx.time` would otherwise be reading a bar that does not exist. A run in which no bar
+   * traded has nothing to finish. */
+  if (bars.length > start) {
+    i = bars.length - 1;
+    strategy.onFinish?.(ctx);
+  }
 
   /* Anything still open is reported as it stands rather than closed out: a position the
    * strategy did not exit is not a trade it made, and forcing one would put a result on the
@@ -281,7 +297,11 @@ export function runBacktest({
     pointValue: broker.pointValue,
     sizeStep: broker.sizeStep,
     minSize: broker.minSize,
-    resolution: baseBars && baseBars.length > 0 ? 'intrabar' : 'pessimistic',
+    /* By what was used, not by what was handed in: minutes that covered no bar settled none. */
+    resolution: subBarsFor.fine > 0 ? 'intrabar' : 'pessimistic',
+    /* Bars that had minutes but not all of them, and were settled as a whole instead. A run
+     * with many of these is closer to a pessimistic one than its label says. */
+    uncoveredBars: subBarsFor.uncovered,
     elapsedMs: Date.now() - startedAt,
   };
 }
@@ -297,9 +317,13 @@ export function runBacktest({
  * Both arrays are ascending, so one walking pointer covers the whole series.
  */
 function makeSubBarLookup(bars, baseBars, stepMs) {
-  if (!baseBars || baseBars.length === 0) return () => null;
-
+  const lookup = (k) => buckets[k];
+  /** Bars settled by their minutes, and bars whose minutes were there but did not cover them. */
+  lookup.fine = 0;
+  lookup.uncovered = 0;
   const buckets = new Array(bars.length);
+  if (!baseBars || baseBars.length === 0) return lookup;
+
   let b = 0;
 
   for (let k = 0; k < bars.length; k++) {
@@ -309,10 +333,36 @@ function makeSubBarLookup(bars, baseBars, stepMs) {
     while (b < baseBars.length && baseBars[b].time < from) b++;
     const startIdx = b;
     while (b < baseBars.length && baseBars[b].time < to) b++;
-    buckets[k] = b > startIdx ? baseBars.slice(startIdx, b) : null;
+    if (b === startIdx) {
+      buckets[k] = null;
+      continue;
+    }
+    const fine = baseBars.slice(startIdx, b);
+    /* The minutes replace the bar, so they have to be all of it. Where some are missing,
+     * the ones that are left never reach the bar's own high or low — and a stop that the
+     * bar plainly touched would not be looked at. Such a bar is settled as a whole. */
+    if (coversRange(bars[k], fine)) {
+      buckets[k] = fine;
+      lookup.fine += 1;
+    } else {
+      buckets[k] = null;
+      lookup.uncovered += 1;
+    }
   }
 
-  return (k) => buckets[k];
+  return lookup;
+}
+
+/** Whether a bar's finer bars reach its own high and its own low. */
+function coversRange(bar, fine) {
+  let high = -Infinity;
+  let low = Infinity;
+  for (const f of fine) {
+    if (f.high > high) high = f.high;
+    if (f.low < low) low = f.low;
+  }
+  const slack = 1e-9 * Math.max(1, Math.abs(bar.high));
+  return high >= bar.high - slack && low <= bar.low + slack;
 }
 
 /** Bar duration: given explicitly, or the smallest gap actually present. */

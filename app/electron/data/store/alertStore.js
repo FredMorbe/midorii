@@ -8,6 +8,7 @@
  */
 import { readFile, writeFile, rename, mkdir } from 'node:fs/promises';
 import path from 'node:path';
+import { serializeWrite } from './serializeWrite.js';
 
 const ALERTS_FILE = 'alerts.json';
 
@@ -57,6 +58,6 @@ export async function loadAlerts(dir) {
 /** Store the whole list, replacing what was there. */
 export async function saveAlerts(dir, alerts) {
   const record = { version: VERSION, alerts, savedAt: Date.now() };
-  await writeAtomic(alertsFile(dir), record);
+  await serializeWrite(dir, () => writeAtomic(alertsFile(dir), record));
   return { savedAt: record.savedAt };
 }

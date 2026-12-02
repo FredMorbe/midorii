@@ -22,6 +22,7 @@
  */
 import { readFile, open, rename, mkdir } from 'node:fs/promises';
 import path from 'node:path';
+import { serializeWrite } from './serializeWrite.js';
 
 const BOTS_FILE = 'bots.json';
 
@@ -96,6 +97,6 @@ export async function saveBots(dir, bots) {
   }
 
   const record = { version: VERSION, bots, savedAt: Date.now() };
-  await writeAtomic(botsFile(dir), record);
+  await serializeWrite(dir, () => writeAtomic(botsFile(dir), record));
   return { savedAt: record.savedAt };
 }

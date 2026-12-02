@@ -71,6 +71,39 @@ const POSITION_TYPE = { undefined: 0, long: 1, short: 2 } as const;
 const ORDER_TYPE = { limit: 1, market: 2, stop: 4, trailingStop: 5 } as const;
 const ORDER_SIDE = { buy: 0, sell: 1 } as const;
 
+/**
+ * How long a market order is given to show up as a position before it is cancelled: forty
+ * reads, a quarter of a second apart. A market order fills in milliseconds, so ten seconds
+ * means something is wrong, not slow.
+ */
+const FILL_POLLS = 40;
+const FILL_POLL_MS = 250;
+
+/**
+ * Whether a refusal is the gateway saying this account has Position Brackets on.
+ *
+ * By its words, because that is all the gateway gives: the refusal carries no code of its own
+ * here. Both halves are required — it must be a refusal (an answer, so the order was not
+ * placed) and it must be this one. Anything that fails to match is thrown as it is.
+ */
+function isPositionBracketRefusal(message: string): boolean {
+    return message.startsWith('ProjectX refused to ') && /position brackets/i.test(message);
+}
+
+/** An order as the gateway takes it, before any bracket is added. */
+interface EntryOrder {
+    contractId: string;
+    side: 'buy' | 'sell';
+    type: 'market' | 'limit' | 'stop';
+    size: number;
+    limitPrice?: number;
+    stopPrice?: number;
+}
+
+/** Where a protective order goes once the fill is known: at a price, or a distance from it. */
+type PlannedLevel = { level: number } | { distance: number };
+interface ProtectionPlan { stop: PlannedLevel | null; target: PlannedLevel | null }
+
 interface ProjectXPosition extends ControlledPosition {
     contractId: string;
     openedAt: number;
@@ -197,6 +230,20 @@ export class ProjectXController implements TradingController {
     private indicator: VisualsSink | null = null;
     private timer: ReturnType<typeof setInterval> | null = null;
     private reconciling = false;
+    /** Instructions sent and not yet answered — see {@link sweepOrphans}. */
+    private sending = 0;
+    /**
+     * Entries asked to trail their stop once filled, by order id, with when they were sent. The
+     * stop goes out as an ordinary bracket, so the position is protected from the first moment;
+     * once the entry has filled and the position is read with that stop, it is replaced by the
+     * gateway's own trailing stop at the same distance. Lost on a restart, which leaves the fixed
+     * stop standing — the safe way to lose it.
+     */
+    private readonly trailAfterFill = new Map<number, number>();
+    /** A market order is being given its stop and target after the fill — see {@link placeThenProtect}. */
+    private protecting = false;
+    /** The account's Position Brackets setting is explained once, not on every order. */
+    private fallbackSaid = false;
     /** A read asked for while one was already running — see {@link nudge}. */
     private rereadWanted = false;
     private nudgeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -449,7 +496,7 @@ export class ProjectXController implements TradingController {
          * in the gateway's own shape throws, and it has to throw HERE — synchronously, out of
          * the press that asked for it — rather than leaving an unprotected order behind. */
         const brackets = this.bracketTicks(priced);
-        void this.send(window.midori.projectx.placeOrder({
+        const entry: EntryOrder = {
             contractId: this.contractId,
             side: spec.side === 'sell' ? 'sell' : 'buy',
             type,
@@ -459,15 +506,239 @@ export class ProjectXController implements TradingController {
             /* No `customTag`, though the spec carries a tag: the gateway requires it to be unique
              * across the account, and every manual order here shares one — the second order of a
              * session would be the one refused. */
-            ...brackets,
-        }), `${spec.side} ${size} ${this.ticker}`, (result) => {
+        };
+        const bracketed = brackets.stopLossTicks != null || brackets.takeProfitTicks != null;
+        /* Only a market order can fall back — see {@link placeMarketWithBrackets}. A resting entry
+         * has no fill to wait for, so its refusal stays a refusal. */
+        const placement = type === 'market' && bracketed
+            ? this.placeMarketWithBrackets(entry, brackets, this.protectionPlan(priced))
+            : window.midori.projectx.placeOrder({ ...entry, ...brackets });
+        void this.send(placement, `${spec.side} ${size} ${this.ticker}`, (result) => {
             /* A resting entry is remembered by id, because that is the only thing separating it
              * from a leftover protective leg once it is sitting on a flat contract — see
              * {@link sweepOrphans}. A market order rests for nobody and is not recorded. */
+            if (spec.bracket?.trailStop && result.orderId != null) this.trailAfterFill.set(result.orderId, Date.now());
             if (type !== 'market' && result.orderId != null) {
                 this.remember(result.orderId, { stop: brackets.stopLossTicks ?? null, target: brackets.takeProfitTicks ?? null });
             }
         }).catch(() => { /* send has already put the venue's refusal in front of the person */ });
+    }
+
+    /**
+     * What the stop and the target of a market order are, to be placed once it has filled.
+     *
+     * Worked out with the order rather than after the fill, so a level that cannot be expressed
+     * throws out of the press that asked for it. A distance wins over a level, as it does in
+     * {@link bracketTicks}; either is resolved against the real fill price later.
+     */
+    private protectionPlan(spec: OrderSpec): ProtectionPlan {
+        const bracket = spec.bracket;
+        const pick = (distance: number | undefined, level: number | undefined): PlannedLevel | null => (
+            distance != null && distance > 0 ? { distance }
+                : level != null ? { level }
+                : null
+        );
+        return {
+            stop: pick(bracket?.stopDistance, bracket?.stopLoss),
+            target: pick(bracket?.targetDistance, bracket?.takeProfit),
+        };
+    }
+
+    /**
+     * A market order with a stop and a target, sent the way the account allows.
+     *
+     * First as the gateway's own brackets, attached the moment it fills. An account with
+     * Position Brackets switched on refuses that outright — and a refusal is an order that was
+     * never placed, which is the only reason a second attempt is safe. So the fallback runs ONLY
+     * on that exact refusal, worded by the gateway itself; a timeout, a margin refusal or
+     * anything else is thrown as it is, because there the first order may still be alive.
+     */
+    private async placeMarketWithBrackets(
+        entry: EntryOrder,
+        brackets: { stopLossTicks?: number; takeProfitTicks?: number },
+        plan: ProtectionPlan,
+    ): Promise<{ orderId: number | null }> {
+        try {
+            return await window.midori.projectx.placeOrder({ ...entry, ...brackets });
+        } catch (e) {
+            if (!(e instanceof Error) || !isPositionBracketRefusal(e.message)) throw e;
+            return await this.placeThenProtect(entry, plan, e.message);
+        }
+    }
+
+    /**
+     * Enter at market with nothing attached, then put the stop and target on what filled.
+     *
+     * The gateway has no call that protects an open position, so these are ordinary resting
+     * orders (see the note on this class) and the position stands unprotected for the round trips
+     * between its fill and its stop. That window is the price of this path, and everything here
+     * is about not letting it become more than that:
+     *
+     *   Only from flat. A fill on top of a position cannot be told apart from the position, so
+     *   there would be no knowing what to protect or at what price.
+     *
+     *   The fill is read back, never assumed. The stop is sized to what the account actually
+     *   holds, and the order is cancelled if it has not filled in time, so it cannot fill later
+     *   into a position nobody is watching.
+     *
+     *   A stop that cannot be placed closes the position again. The person asked for a trade
+     *   with a stop, and a trade without one is not what was asked for. A target that cannot be
+     *   placed leaves the position open: the stop is already on it.
+     *
+     * Every failure ends in an error that says what the account holds now. Nothing is retried:
+     * an instruction that timed out may have arrived, and sending it again is how an account
+     * ends up with two.
+     */
+    private async placeThenProtect(entry: EntryOrder, plan: ProtectionPlan, refusal: string): Promise<{ orderId: number | null }> {
+        const ticker = this.ticker;
+        if (this.protecting) {
+            throw new Error(`Another ${ticker} order is still being given its stop and target — wait for it to finish.`);
+        }
+        this.protecting = true;
+        try {
+            const held = (await window.midori.projectx.positions() as GatewayPosition[])
+                .filter((p) => p.contractId === entry.contractId);
+            if (held.length) {
+                throw new Error(
+                    `${refusal.replace(/[.\s]+$/, '')}. The stop and target can only be placed after the fill on a flat contract, and ${ticker} is `
+                    + 'not flat. Turn on Auto OCO Brackets on the platform, or add the stop and target to the position afterwards.',
+                );
+            }
+
+            /* A timeout is not a refusal: the order may be in. It is waited for like any other, and
+             * only reported if nothing ever shows up. */
+            let placed: { orderId: number | null } | null = null;
+            let unanswered: Error | null = null;
+            try {
+                placed = await window.midori.projectx.placeOrder(entry);
+            } catch (e) {
+                if (!(e instanceof Error) || !/did not answer/.test(e.message)) throw e;
+                unanswered = e;
+            }
+
+            const wantLong = entry.side === 'buy';
+            /* One position per contract is what the gateway nets to. Several means this is not the
+             * account it was assumed to be, and guessing which one to protect is not an option. */
+            const holding = async (): Promise<GatewayPosition | null> => {
+                const rows = (await window.midori.projectx.positions() as GatewayPosition[])
+                    .filter((p) => p.contractId === entry.contractId);
+                if (rows.length > 1) {
+                    throw new Error(`The account lists ${rows.length} ${ticker} positions after the order — expected one. Check it on the platform; no stop or target was placed.`);
+                }
+                return rows[0] ?? null;
+            };
+
+            let filled: GatewayPosition | null = null;
+            for (let attempt = 0; attempt < FILL_POLLS; attempt += 1) {
+                let read: GatewayPosition | null | undefined;
+                try {
+                    read = await holding();
+                } catch (e) {
+                    /* A read that failed told nothing, so it is asked again until the time is up — but
+                     * an answer that was wrong is not a read that failed. */
+                    if (e instanceof Error && e.message.includes('positions after the order')) throw e;
+                }
+                if (read) filled = read;
+                if (filled && filled.size >= entry.size) break;
+                await new Promise((resolve) => setTimeout(resolve, FILL_POLL_MS));
+            }
+
+            if (!(filled && filled.size >= entry.size)) {
+                /* Not (fully) in yet. What is left of the order is cancelled, so it cannot fill into a
+                 * position that has no stop. A cancel that fails means there was nothing left to cancel
+                 * — it filled or was never accepted — and the read after it says which. */
+                let cancelled = false;
+                if (placed?.orderId != null) {
+                    try {
+                        await window.midori.projectx.cancelOrder(placed.orderId);
+                        cancelled = true;
+                    } catch { /* settled by the read below */ }
+                }
+                filled = await holding();
+                if (!filled) {
+                    throw new Error(
+                        `The ${ticker} market order was sent, but no position showed up within ${Math.round(FILL_POLLS * FILL_POLL_MS / 1000)} seconds, `
+                        + 'so no stop or target was placed. '
+                        + (cancelled ? 'The order was cancelled — nothing is open.'
+                            : unanswered ? `${unanswered.message}`
+                            : 'The order could not be cancelled and may still fill — check the account.'),
+                    );
+                }
+            }
+
+            const signed = filled.type === POSITION_TYPE.short ? -filled.size : filled.size;
+            if ((signed > 0) !== wantLong) {
+                throw new Error(`The ${ticker} position is not on the side that was ordered — no stop or target was placed. Check the account.`);
+            }
+            const size = Math.abs(signed);
+            const closing: 'buy' | 'sell' = wantLong ? 'sell' : 'buy';
+            const fill = filled.averagePrice;
+            const sign = wantLong ? 1 : -1;
+            const levelPrice = (planned: PlannedLevel | null, winning: boolean): number | null => {
+                if (!planned) return null;
+                if ('level' in planned) return this.onTick(planned.level);
+                const ticks = Math.max(1, Math.round(planned.distance / this.dealing.tickSize));
+                return this.onTick(fill + (winning ? sign : -sign) * ticks * this.dealing.tickSize);
+            };
+            const stopPrice = levelPrice(plan.stop, false);
+            const targetPrice = levelPrice(plan.target, true);
+
+            if (stopPrice != null) {
+                try {
+                    await window.midori.projectx.placeOrder({ contractId: entry.contractId, side: closing, type: 'stop', size, stopPrice });
+                } catch (e) {
+                    const reason = e instanceof Error ? e.message : String(e);
+                    /* An answer that never came does not say the stop is not there. */
+                    if (await this.stopRests(entry.contractId, closing)) {
+                        this.notify(`The ${ticker} stop was placed, but its confirmation failed: ${reason}`, 'error');
+                    } else {
+                        try {
+                            await window.midori.projectx.closePosition(entry.contractId);
+                        } catch (closeError) {
+                            throw new Error(
+                                `The ${ticker} position is OPEN WITHOUT A STOP. The stop could not be placed (${reason}) and closing the position failed too `
+                                + `(${closeError instanceof Error ? closeError.message : String(closeError)}). Close it on the platform now.`,
+                            );
+                        }
+                        throw new Error(`The ${ticker} stop could not be placed (${reason}), so the position was closed again at market. It was not left open without a stop.`);
+                    }
+                }
+            }
+            if (targetPrice != null) {
+                try {
+                    await window.midori.projectx.placeOrder({ contractId: entry.contractId, side: closing, type: 'limit', size, limitPrice: targetPrice });
+                } catch (e) {
+                    throw new Error(
+                        `The ${ticker} position is open${stopPrice != null ? ' with its stop' : ''}, but the target could not be placed: `
+                        + `${e instanceof Error ? e.message : String(e)}. Set it again on the platform or on the chart.`,
+                    );
+                }
+            }
+
+            if (!this.fallbackSaid) {
+                this.fallbackSaid = true;
+                this.notify(
+                    `${this.accountName} has Position Brackets on, so the ${ticker} stop and target were placed right after the fill `
+                    + 'instead of with the order. Turn on Auto OCO Brackets on the platform to send them together.',
+                    'info',
+                );
+            }
+            return placed ?? { orderId: null };
+        } finally {
+            this.protecting = false;
+        }
+    }
+
+    /** Whether a stop in the closing direction is resting on the contract right now. Unreadable counts as no. */
+    private async stopRests(contractId: string, closing: 'buy' | 'sell'): Promise<boolean> {
+        try {
+            const orders = await window.midori.projectx.openOrders() as GatewayOrder[];
+            return orders.some((o) => (
+                o.contractId === contractId && o.side === ORDER_SIDE[closing] && o.type === ORDER_TYPE.stop
+            ));
+        } catch {
+            return false;
+        }
     }
 
     /**
@@ -548,12 +819,12 @@ export class ProjectXController implements TradingController {
          * whatever the pixel stands for, and the gateway refuses a price off its increment. */
         const level = this.onTick(price);
         const patch = order.type === ORDER_TYPE.stop ? { stopPrice: level } : { limitPrice: level };
-        void this.send(window.midori.projectx.modifyOrder(orderId, patch), 'move the order');
+        void this.send(window.midori.projectx.modifyOrder(orderId, patch), 'move the order').catch(() => { /* send has already put the venue's refusal in front of the person */ });
     }
 
     /** Cancel one resting order — what the dock's cancel button reaches. */
     cancelOrder(orderId: number): void {
-        void this.send(window.midori.projectx.cancelOrder(orderId), 'cancel the order');
+        void this.send(window.midori.projectx.cancelOrder(orderId), 'cancel the order').catch(() => { /* send has already put the venue's refusal in front of the person */ });
     }
 
     /**
@@ -571,7 +842,7 @@ export class ProjectXController implements TradingController {
         void this.send(
             Promise.all(ids.map((id) => window.midori.projectx.cancelOrder(id))),
             'cancel the orders',
-        );
+        ).catch(() => { /* send has already put the venue's refusal in front of the person */ });
     }
 
     /**
@@ -671,7 +942,7 @@ export class ProjectXController implements TradingController {
         void this.send(
             window.midori.projectx.closePosition(position.contractId),
             `close ${this.ticker}`,
-        );
+        ).catch(() => { /* send has already put the venue's refusal in front of the person */ });
     }
 
     /**
@@ -1011,12 +1282,17 @@ export class ProjectXController implements TradingController {
      * sweep in which an order this app had just placed looked like an order nobody claimed.
      */
     private async send<T>(work: Promise<T>, what: string, record?: (result: T) => void): Promise<T> {
+        this.sending += 1;
+        let answered = false;
         try {
             const result = await work;
             record?.(result);
+            answered = true;
+            this.sending -= 1;
             await this.reconcile();
             return result;
         } catch (e) {
+            if (!answered) this.sending -= 1;
             this.notify(e instanceof Error ? e.message : String(e), 'error');
             /* Re-read even after a refusal: a rejected instruction can still have changed
              * something (a partial fill, a bracket that did land), and the screen must go
@@ -1157,6 +1433,7 @@ export class ProjectXController implements TradingController {
              * than waiting out the slow beat. */
             const closedSomething = this.open.length < held;
             this.announceFills();
+            this.trailFilled(alive);
             await this.sweepOrphans(positions);
             await this.resizeGuards();
             void this.refreshHistory(closedSomething);
@@ -1175,6 +1452,41 @@ export class ProjectXController implements TradingController {
         if (this.rereadWanted) {
             this.rereadWanted = false;
             await this.reconcile();
+        }
+    }
+
+    /**
+     * Replace the bracket stop of an entry asked to trail, once that entry has filled.
+     *
+     * Only a position opened after the entry was sent counts as its fill: the gateway nets one
+     * position per contract, and an entry that was cancelled must not set a trail on a position
+     * that was there before it. A position not yet showing its stop is waited for; a request
+     * older than an hour is dropped.
+     */
+    private trailFilled(resting: ReadonlySet<number>): void {
+        if (this.trailAfterFill.size === 0) return;
+        const position = this.open[0];
+        for (const [orderId, at] of [...this.trailAfterFill]) {
+            if (Date.now() - at > 60 * 60_000) { this.trailAfterFill.delete(orderId); continue; }
+            if (resting.has(orderId)) continue; // still waiting to fill
+            if (!position || !(position.openedAt >= at - 10_000)) {
+                // Gone without a position of its own: cancelled, or filled and already closed.
+                if (!position) this.trailAfterFill.delete(orderId);
+                continue;
+            }
+            if (position.trailing) { this.trailAfterFill.delete(orderId); continue; }
+            if (position.stopLoss == null) continue; // the bracket stop is not listed yet
+            this.trailAfterFill.delete(orderId);
+            const distance = Math.abs(position.entryPrice - position.stopLoss);
+            const id = position.id;
+            /* After this read has settled: replacing a stop is two instructions of its own. */
+            setTimeout(() => {
+                try {
+                    this.setTrailing(distance, id);
+                } catch (e) {
+                    this.notify(`The ${this.ticker} stop could not be set to trail — it stays where it is. ${e instanceof Error ? e.message : String(e)}`, 'error');
+                }
+            }, 0);
         }
     }
 
@@ -1204,6 +1516,10 @@ export class ProjectXController implements TradingController {
             && (o.type === ORDER_TYPE.stop || o.type === ORDER_TYPE.trailingStop || o.type === ORDER_TYPE.limit)
         ));
         if (!orphans.length) return;
+        /* An instruction of this app's is still unanswered. The venue can list the order it
+         * placed before the answer naming it arrives, and for that one read it looks like an
+         * order nobody claimed. The read that follows the answer sweeps what is really left. */
+        if (this.sending > 0) return;
         if (this.sweepSuspended) {
             /* Said once, not on every read: the sweep is what removes a stop left working against
              * a closed position, and the person has to know it is not running. */

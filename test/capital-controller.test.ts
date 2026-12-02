@@ -1415,3 +1415,38 @@ describe('the stop and target planned on a resting order', () => {
         }
     });
 });
+
+describe('an entry whose stop trails', () => {
+    it('sends a fixed stop with the order, then turns it into the venue trail at the distance from the fill', async () => {
+        let open = false;
+        const { calls } = stubVenue({
+            positions: () => Promise.resolve(open ? [venuePosition({ level: 1.0925, stopLevel: 1.0905 })] : []),
+            openPosition: (arg: unknown) => { calls.push({ name: 'openPosition', arg }); open = true; return Promise.resolve(accepted()); },
+        });
+        const c = new CapitalController({ epic: 'EURUSD', notify: noop });
+        c.order({ side: 'buy', size: 1000, bracket: { stopLoss: 1.0905, trailStop: true } });
+        await settle();
+        expect(calls.find((x) => x.name === 'openPosition')!.arg).toMatchObject({ stopLevel: 1.0905 });
+
+        c.refreshVisuals();
+        await vi.waitFor(() => expect(calls.some((x) => x.name === 'amendPosition')).toBe(true));
+        const amend = calls.find((x) => x.name === 'amendPosition')!.arg as Record<string, unknown>;
+        expect(amend).toMatchObject({ dealId: 'deal-1', trailingStop: true });
+        expect(amend.stopDistance).toBeCloseTo(0.002, 9);
+    });
+
+    it('leaves the stop fixed where nobody asked for a trail', async () => {
+        let open = false;
+        const { calls } = stubVenue({
+            positions: () => Promise.resolve(open ? [venuePosition({ level: 1.0925, stopLevel: 1.0905 })] : []),
+            openPosition: (arg: unknown) => { calls.push({ name: 'openPosition', arg }); open = true; return Promise.resolve(accepted()); },
+        });
+        const c = new CapitalController({ epic: 'EURUSD', notify: noop });
+        c.order({ side: 'buy', size: 1000, bracket: { stopLoss: 1.0905 } });
+        await settle();
+        c.refreshVisuals();
+        await settle();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(calls.filter((x) => x.name === 'amendPosition')).toHaveLength(0);
+    });
+});

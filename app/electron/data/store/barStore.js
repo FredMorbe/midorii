@@ -125,11 +125,25 @@ export function bucketEnd(start, spec) {
   return start + spec.ms;
 }
 
+/**
+ * A name that stays inside the data folder once it is a file name.
+ *
+ * Checked where the path is built, so no caller can forget it. Only what leaves the folder is
+ * refused — a separator, a drive or stream colon, a parent step — because the names datasets
+ * already have are the venues' own spellings and are not this function's to narrow.
+ */
+function datasetName(symbol) {
+  if (typeof symbol !== 'string' || !symbol || /[\\/:\0]/.test(symbol) || symbol.includes('..')) {
+    throw new Error(`${JSON.stringify(symbol)} is not a dataset name.`);
+  }
+  return symbol;
+}
+
 function datasetPath(dataDir, symbol) {
-  return path.join(dataDir, `${symbol}-${BASE_TIMEFRAME}.bin`);
+  return path.join(dataDir, `${datasetName(symbol)}-${BASE_TIMEFRAME}.bin`);
 }
 function metaPath(dataDir, symbol) {
-  return path.join(dataDir, `${symbol}-${BASE_TIMEFRAME}.meta.json`);
+  return path.join(dataDir, `${datasetName(symbol)}-${BASE_TIMEFRAME}.meta.json`);
 }
 
 /**

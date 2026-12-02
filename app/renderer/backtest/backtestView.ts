@@ -454,6 +454,24 @@ function duration(ms: number): string {
     return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }
 
+/** What one run is of: the market, the range and the account it was run with. */
+interface RunPlan {
+    symbol: string;
+    origin: string;
+    timeframe: string;
+    from: number;
+    to: number;
+    /** How long one stored base bar of this market is. */
+    baseMs: number;
+    intrabar: boolean;
+    strategyName: string;
+    balance: number;
+    costsOn: boolean;
+    pointValue: number;
+    sizeStep: number | null;
+    minSize: number | null;
+}
+
 export interface BacktestViewHandle {
     /** Current single-run figures for the app title bar. */
     summary(): BacktestAccountSummary;
@@ -522,6 +540,8 @@ export function mountBacktestView(host: HTMLElement, options: BacktestViewOption
         result = review.result;
         resultBars = review.bars;
         resultSettings = snapshot;
+        // The form was just set to what this result is of; pin that, like a run does.
+        resultOf = capturePlan({ name: strategy()?.name ?? strategyId });
         savedId = null;
         sweepResult = null;
         selectedTradeIndex = 0;
@@ -604,6 +624,8 @@ export function mountBacktestView(host: HTMLElement, options: BacktestViewOption
 
     let result: BacktestResult | null = null;
     let resultSettings: StrategySettingsSnapshot | null = null;
+    /** What the result on screen is of — see {@link capturePlan}. Null for one opened from the library. */
+    let resultOf: RunPlan | null = null;
     let savedId: string | null = null;
     let sweepResult: SweepRun | null = null;
     let sweepSavedId: string | null = null;
@@ -852,8 +874,25 @@ export function mountBacktestView(host: HTMLElement, options: BacktestViewOption
      * Closed bars only. The engine must never see the bar currently forming — a strategy
      * acting on a bar that is still moving is reading the future.
      */
-    async function loadBars(): Promise<{ bars: MidoriBar[]; baseBars: MidoriBar[] | null }> {
-        const name = market();
+    /**
+     * What one run is of, read off the form once — before the first thing it waits for.
+     *
+     * The form stays editable while bars load and while a sweep runs. A run that read the form
+     * again afterwards fetched one market and filed its result under another, and a finished
+     * result changed its caption with the next edit although nothing had been run again.
+     */
+    function capturePlan(spec: { name: string }): RunPlan {
+        return {
+            symbol: market(), origin, timeframe, from, to, baseMs: baseMs(), intrabar,
+            strategyName: spec.name, balance, costsOn, pointValue,
+            sizeStep: sizeStep > 0 ? sizeStep : null,
+            minSize: minSize > 0 ? minSize : null,
+        };
+    }
+
+    async function loadBars(plan: RunPlan): Promise<{ bars: MidoriBar[]; baseBars: MidoriBar[] | null }> {
+        const { symbol: name, origin, timeframe, from, to, intrabar } = plan;
+        const baseMs = (): number => plan.baseMs;
 
         if (origin !== LIBRARY) {
             const venue = venues.find((v) => v.id === origin);
@@ -920,9 +959,11 @@ export function mountBacktestView(host: HTMLElement, options: BacktestViewOption
         const spec = strategy();
         if (running || !spec || !guard()) return;
 
+        const plan = capturePlan(spec);
         running = true;
         result = null;
         resultSettings = null;
+        resultOf = null;
         resultBars = [];
         selectedTradeIndex = 0;
         savedId = null;
@@ -931,30 +972,31 @@ export function mountBacktestView(host: HTMLElement, options: BacktestViewOption
 
         try {
             const params = resolveStrategyParams(strategyId, paramsFor(strategyId));
-            const snapshot = strategySettingsSnapshot(strategyId, params, timeframe);
+            const snapshot = strategySettingsSnapshot(strategyId, params, plan.timeframe);
             const definition = getRuleStrategies().find((entry) => entry.id === snapshot.strategy) ?? null;
-            const { bars, baseBars } = await loadBars();
+            const { bars, baseBars } = await loadBars(plan);
 
             say(`Running ${bars.length.toLocaleString()} bars…`);
             await nextFrame();
 
             resultSettings = snapshot;
             const built = buildStrategy(snapshot.strategy, snapshot.params, bars, undefined,
-                { pointValue, sizeStep: sizeStep > 0 ? sizeStep : null, minSize: minSize > 0 ? minSize : null, definition: definition ?? undefined });
+                { pointValue: plan.pointValue, sizeStep: plan.sizeStep, minSize: plan.minSize, definition: definition ?? undefined });
             result = runBacktest({
                 bars,
                 baseBars,
                 strategy: built,
                 broker: {
-                    balance,
-                    costs: costsOn ? undefined : NO_COSTS,
-                    pointValue,
-                    sizeStep: sizeStep > 0 ? sizeStep : null,
-                    minSize: minSize > 0 ? minSize : null,
+                    balance: plan.balance,
+                    costs: plan.costsOn ? undefined : NO_COSTS,
+                    pointValue: plan.pointValue,
+                    sizeStep: plan.sizeStep,
+                    minSize: plan.minSize,
                 },
-                stepMs: timeframeToMs(timeframe),
+                stepMs: timeframeToMs(plan.timeframe),
             });
             resultBars = [...bars];
+            resultOf = plan;
 
             if (result.trades.length === 0) {
                 status = { text: 'The strategy took no trades over this range — nothing was filed.' };
@@ -965,8 +1007,8 @@ export function mountBacktestView(host: HTMLElement, options: BacktestViewOption
                     strategyName: spec.name,
                     params,
                     definition,
-                    symbol: market(),
-                    timeframe,
+                    symbol: plan.symbol,
+                    timeframe: plan.timeframe,
                     from: bars[0]!.time,
                     to: bars[bars.length - 1]!.time,
                 });
@@ -999,8 +1041,11 @@ export function mountBacktestView(host: HTMLElement, options: BacktestViewOption
             return;
         }
 
+        const plan = capturePlan(spec);
+        const sweepStrategy = strategyId;
         running = true;
         result = null;
+        resultOf = null;
         resultBars = [];
         selectedTradeIndex = 0;
         sweepResult = null;
@@ -1009,28 +1054,28 @@ export function mountBacktestView(host: HTMLElement, options: BacktestViewOption
         paint();
 
         try {
-            const { bars, baseBars } = await loadBars();
+            const { bars, baseBars } = await loadBars(plan);
 
             say(`Sweeping ${total.toLocaleString()} combinations over ${bars.length.toLocaleString()} bars…`);
             /* The fixed half of the settings. Anything swept is overwritten per combination,
              * so what is left here is exactly what every run shares. */
-            const base: Record<string, unknown> = { ...paramsFor(strategyId) };
+            const base: Record<string, unknown> = { ...paramsFor(sweepStrategy) };
             for (const key of Object.keys(ranges)) delete base[key];
 
             handle = startSweep({
-                strategy: strategyId,
+                strategy: sweepStrategy,
                 ranges,
                 base,
                 bars,
                 baseBars,
                 from: bars[0]!.time,
-                to: bars[bars.length - 1]!.time + timeframeToMs(timeframe),
-                balance,
-                costs: costsOn ? null : NO_COSTS,
-                pointValue,
-                sizeStep: sizeStep > 0 ? sizeStep : null,
-                minSize: minSize > 0 ? minSize : null,
-                stepMs: timeframeToMs(timeframe),
+                to: bars[bars.length - 1]!.time + timeframeToMs(plan.timeframe),
+                balance: plan.balance,
+                costs: plan.costsOn ? null : NO_COSTS,
+                pointValue: plan.pointValue,
+                sizeStep: plan.sizeStep,
+                minSize: plan.minSize,
+                stepMs: timeframeToMs(plan.timeframe),
                 trainFraction,
                 metric,
                 minTrades,
@@ -1049,11 +1094,12 @@ export function mountBacktestView(host: HTMLElement, options: BacktestViewOption
             }
 
             sweepResult = finished;
+            resultOf = plan;
             const summary = await window.midori.sweep.save({
                 ...finished,
-                strategyName: spec.name,
-                symbol: market(),
-                timeframe,
+                strategyName: plan.strategyName,
+                symbol: plan.symbol,
+                timeframe: plan.timeframe,
             });
             sweepSavedId = summary.id;
             status = {
@@ -1953,11 +1999,12 @@ export function mountBacktestView(host: HTMLElement, options: BacktestViewOption
 
         registerBacktestTradeReview();
         const trade = trades[selectedTradeIndex] ?? trades[0]!;
+        const of = resultOf ?? { symbol: market(), timeframe };
         const chart = new Vela(chartHost, {
-            symbol: market(),
-            timeframe,
+            symbol: of.symbol,
+            timeframe: of.timeframe,
             data: resultBars,
-            visibleRange: clampReviewRange(tradeReviewRange(trade, timeframeToMs(timeframe))),
+            visibleRange: clampReviewRange(tradeReviewRange(trade, timeframeToMs(of.timeframe))),
             live: false,
             theme: options.theme(),
             height: '100%',
@@ -1993,9 +2040,11 @@ export function mountBacktestView(host: HTMLElement, options: BacktestViewOption
         if (!result) return;
         const spec = strategy();
 
+        // Of the run that made it, not of whatever the form has been changed to since.
+        const of = resultOf ?? { symbol: market(), timeframe, from, to, strategyName: spec?.name ?? strategyId };
         const resultCard = card(
-            `${market()} · ${TIMEFRAMES.find((t) => t.value === timeframe)?.label ?? timeframe}`,
-            `${spec?.name ?? strategyId} · ${formatDay(from)} – ${formatDay(to)} · `
+            `${of.symbol} · ${TIMEFRAMES.find((t) => t.value === of.timeframe)?.label ?? of.timeframe}`,
+            `${of.strategyName} · ${formatDay(of.from)} – ${formatDay(of.to)} · `
             + `${formatMoney(result.initialBalance)} start · ${result.barCount.toLocaleString()} bars`,
             'Backtest result',
         );
@@ -2126,9 +2175,10 @@ export function mountBacktestView(host: HTMLElement, options: BacktestViewOption
         if (!sweep) return;
         const spec = strategy();
 
+        const of = resultOf ?? { symbol: market(), timeframe, strategyName: spec?.name ?? strategyId };
         const resultCard = card(
-            `${market()} · ${TIMEFRAMES.find((t) => t.value === timeframe)?.label ?? timeframe}`,
-            `${spec?.name ?? strategyId} · ${formatDay(sweep.from)} – ${formatDay(sweep.to)} · `
+            `${of.symbol} · ${TIMEFRAMES.find((t) => t.value === of.timeframe)?.label ?? of.timeframe}`,
+            `${of.strategyName} · ${formatDay(sweep.from)} – ${formatDay(sweep.to)} · `
             + `${sweep.combinationCount.toLocaleString()} combinations in ${duration(sweep.elapsedMs)}`,
             'Sweep result',
         );

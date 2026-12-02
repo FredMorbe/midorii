@@ -113,3 +113,48 @@ describe('sessionBars', () => {
         expect(sessionBars(partial, clockOf, 8 * 60 + 30, 15 * 60).bars.length).toBe(3);
     });
 });
+
+/**
+ * `settled`: only bars that are over, each stamped with the first source bar from which that is
+ * known — what a strategy may act on. A bot\'s history ends at the bar that just closed, so a
+ * bar still forming there must not count as one that closed.
+ */
+describe('settled aggregates', () => {
+    it('leaves out a bucket that is still forming', () => {
+        const { bars, sourceEnd } = bucketBars(minutes(25), 10 * MIN, { settled: true });
+        expect(bars.length).toBe(2);
+        expect(sourceEnd).toEqual([9, 19]);
+    });
+
+    it('keeps a bucket whose last minute has closed, even where the history ends there', () => {
+        expect(bucketBars(minutes(20), 10 * MIN, { settled: true }).sourceEnd).toEqual([9, 19]);
+    });
+
+    it('knows a bucket with its last minutes missing is over only when the next bar arrives', () => {
+        const gapped = [...minutes(8), ...minutes(10, T0 + 60 * MIN)];
+        const { sourceEnd } = bucketBars(gapped, 10 * MIN, { settled: true });
+        expect(sourceEnd).toEqual([8, 17]);
+    });
+
+    it('leaves out a session that has not reached its close', () => {
+        const day = Array.from({ length: 300 }, (_, i) => {
+            const p = 100;
+            // 06:00 to 10:59 Central: the 08:30-15:00 window has only begun.
+            return { time: Date.parse('2024-06-03T11:00:00Z') + i * MIN, open: p, high: p, low: p, close: p, volume: 1 };
+        });
+        const clockOf = readBarClock(day, 'America/Chicago');
+        expect(sessionBars(day, clockOf, 8 * 60 + 30, 15 * 60, { settled: true }).bars.length).toBe(0);
+        expect(sessionBars(day, clockOf, 8 * 60 + 30, 15 * 60).bars.length).toBe(1);
+    });
+
+    it('stamps a session that closed early on the first bar after it', () => {
+        // Bars to 12:59 Central, then the next day.
+        const short = Array.from({ length: 420 }, (_, i) => ({ time: Date.parse('2024-06-03T11:00:00Z') + i * MIN, open: 1, high: 1, low: 1, close: 1, volume: 1 }));
+        const next = Array.from({ length: 10 }, (_, i) => ({ time: Date.parse('2024-06-04T11:00:00Z') + i * MIN, open: 1, high: 1, low: 1, close: 1, volume: 1 }));
+        const both = [...short, ...next];
+        const clockOf = readBarClock(both, 'America/Chicago');
+        const settled = sessionBars(both, clockOf, 8 * 60 + 30, 15 * 60, { settled: true });
+        expect(settled.days).toEqual(['2024-06-03']);
+        expect(settled.sourceEnd).toEqual([420]);
+    });
+});

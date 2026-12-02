@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
-import { appendTicks, listRecordings, readTicks } from '../app/electron/data/store/tickStore.js';
+import { appendTicks, deleteRecording, listRecordings, readRecordingMeta, readTicks, writeRecordingMeta } from '../app/electron/data/store/tickStore.js';
 import { createTickRecorder, recordedDatasetName } from '../app/electron/data/tickRecorder.js';
 import { readDataset, STRIDE } from '../app/electron/data/store/barStore.js';
 import { loadRecorderEnabled, saveRecorderEnabled } from '../app/electron/data/store/recorderStore.js';
@@ -187,5 +187,43 @@ describe('the recorder setting', () => {
         await saveRecorderEnabled(root, false);
         expect(await loadRecorderEnabled(root)).toBe(false);
         expect(JSON.parse(await readFile(path.join(root, 'recorder.json'), 'utf8'))).toEqual({ enabled: false });
+    });
+});
+
+describe('removing a recording', () => {
+    it('takes every day of one contract and leaves the others', async () => {
+        await appendTicks(root, 'NQU6', [[T, 1, 100, 1, 0], [T + 86_400_000, 1, 101, 1, 0]]);
+        await writeRecordingMeta(root, 'NQU6', { contractId: 'CON.F.US.ENQ.U26', tickSize: 0.25, tickValue: 5 });
+        await appendTicks(root, 'ESU6', [[T, 1, 50, 1, 0]]);
+
+        expect(await deleteRecording(root, 'NQU6')).toBe(true);
+
+        expect((await listRecordings(root)).map((r) => r.name)).toEqual(['ESU6']);
+        expect(await readRecordingMeta(root, 'NQU6')).toBeNull();
+        expect(await readTicks(root, 'NQU6', T, T + 10)).toEqual([]);
+    });
+
+    it('answers false for one that is not there, and refuses a name that is not one', async () => {
+        expect(await deleteRecording(root, 'NQU6')).toBe(false);
+        await expect(deleteRecording(root, '../NQU6')).rejects.toThrow(/cannot name a recording/);
+    });
+
+    it('writes the contract down again when the feed is recorded after a removal', async () => {
+        const recorder = createTickRecorder({
+            ticksRoot: path.join(root, 'ticks'), dataDir: path.join(root, 'bars'),
+            nameOf: () => 'NQU6', infoOf: () => ({ tickSize: 0.25, tickValue: 5 }), now: () => T,
+        });
+        const tape = path.join(root, 'ticks');
+        const print = { price: 100, volume: 1, type: 0, timestamp: new Date(T).toISOString() };
+        recorder.onPrints('CON.F.US.ENQ.U26', [print]);
+        await recorder.flush(true);
+        await vi.waitFor(async () => expect(await readRecordingMeta(tape, 'NQU6')).not.toBeNull());
+
+        recorder.forget('NQU6');
+        await deleteRecording(tape, 'NQU6');
+        recorder.onPrints('CON.F.US.ENQ.U26', [print]);
+        await recorder.flush(true);
+        await vi.waitFor(async () => expect(await readRecordingMeta(tape, 'NQU6')).toMatchObject({ tickSize: 0.25 }));
+        await recorder.stop();
     });
 });

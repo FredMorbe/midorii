@@ -187,6 +187,14 @@ export function createTickRecorder({ ticksRoot, dataDir, nameOf, infoOf = () => 
     onQuote,
     flush,
     isEnabled: () => on,
+    /**
+     * A recording is about to be removed: drop what is still waiting to be written to it, and
+     * write the contract's details down again if it is recorded after that.
+     */
+    forget(name) {
+      pending.delete(name);
+      described.delete(name);
+    },
     /** Switching off writes out what was already recorded, and records nothing further. */
     async setEnabled(next) {
       on = next === true;

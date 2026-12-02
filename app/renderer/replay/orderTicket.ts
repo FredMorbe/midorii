@@ -35,6 +35,8 @@ export interface TicketDraft {
     sizing: TicketSizing;
     /** Units, when the size is typed rather than derived. */
     fixedSize: number | null;
+    /** Trail the stop at the distance it is placed from the fill, once the order has filled. */
+    trailStop?: boolean;
 }
 
 /** A ticket with nothing in it. */
@@ -541,6 +543,7 @@ export function ticketOrder(draft: TicketDraft, side: 'buy' | 'sell', size: numb
     const bracket: OrderBracket = {};
     if (draft.stopLoss != null) bracket.stopLoss = draft.stopLoss;
     if (draft.takeProfit != null) bracket.takeProfit = draft.takeProfit;
+    if (draft.trailStop && draft.stopLoss != null) bracket.trailStop = true;
 
     return {
         side,

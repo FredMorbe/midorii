@@ -7,6 +7,33 @@ Vela's — the charting library Midorii is built on and forked from.
 
 ### Added
 
+- **Follow the whole accumulation, manipulation and distribution cycle.** A new chart study,
+  AMD Fable, boxes a tight range, the sweep of one of its edges, and the move that follows on
+  the other side. A distribution is only drawn once a candle has closed beyond the opposite
+  edge of the range, and its box then grows with the move until a close returns inside the
+  range. A line marks the swept edge, each phase is named beside its box, and alerts fire on
+  the sweep and on the confirming close. The range is measured against ATR, so the same
+  settings carry from one market to the next; the defaults are tuned for one-minute charts.
+  Sweeps that are never confirmed stay hidden unless you ask for them. Two optional conditions
+  make the confirmation stricter: a trend filter that only accepts a move on the trend side of
+  a moving average, and a requirement that a fair value gap in the direction of the move,
+  larger than a chosen share of ATR, has formed since the sweep. The matching strategy trades
+  the same setups in backtests, parameter sweeps, and trading bots: it enters with the
+  confirming close at the next open, puts the stop at the furthest price of the sweep, and
+  targets a fixed reward-to-risk that starts at one to one.
+
+- **See where a forecasting model thinks price could go.** A new beta chart study, Kronos
+  Forecast, runs the open Kronos candlestick model on your own machine and draws its sampled
+  price paths to the right of the last closed candle, with their median and the share of paths
+  that end higher and lower. Instead of single paths it can show a heatmap that shades each
+  price band by how many paths pass through it. A new forecast is computed each time a candle closes; during a
+  replay it waits until the chart rests. You choose the model size, the number of paths, how
+  far ahead to look and how much history the model reads. The study uses an NVIDIA graphics
+  card when one is available and the processor otherwise, switches between them on its own,
+  and names the one it used. It needs a one-time install with `npm run kronos:setup`; without
+  it the study says so on the chart. The paths are a model's samples, not a tested trading
+  signal.
+
 - **Keep a journal for every replay.** Ending a session now asks what you saw and what to file it
   under — a note and tags, both optional — and a new button in the top bar keeps a snapshot of the
   chart at any moment of the session; the snapshots are filed with the run, and survive putting
@@ -204,6 +231,51 @@ Vela's — the charting library Midorii is built on and forked from.
   open both and they sit next to each other, with the chart making room. Which of them is open
   is remembered, like the widths you drag.
 
+- **Capital.com tells you what filled and what closed.** A pending order that fills, or a stop or
+  target that closes a position, now shows a message as well as the sound.
+
+- **A warning above the order button when the account stops answering.** The ticket on a ProjectX
+  or Capital.com account says that what it shows may be out of date. The order can still be sent.
+
+- **See and adjust the stop and target of a pending order.** A resting order now shows the stop
+  and target it will carry as dashed lines on the chart, with what each would be worth, and as
+  Stop and Target in the order list. On the paper account and on Capital.com orders placed from
+  Midorii you can drag either line, and dragging the entry takes both along at the same distance.
+  On ProjectX the lines are shown and follow the entry, but the gateway cannot change a bracket
+  on a waiting order, so to change one you cancel the order and place it again.
+
+- **Trail the stop from the order ticket.** Under the stop loss in the ticket beside the chart,
+  **Trail the stop** makes the stop follow the price once the order has filled, at the distance
+  you placed it from the fill, and never move back. Until the fill it is an ordinary stop, so the
+  position is protected from the first moment. On Capital.com and ProjectX the stop is handed to
+  the venue's own trailing stop as soon as the filled position shows it. The switch is offered on
+  the paper account, in replay, on Capital.com and on ProjectX, and it stays on from one order to
+  the next until you switch it off.
+
+- **Save the chart in one press.** A **Save** button beside **Layouts** in the chart's top bar,
+  and **Ctrl+S**, save the Chart tab as it is — every chart's market, timeframe, style, colours,
+  indicators and drawings — over the layout you are on. The first time it asks for a name. The
+  Layouts menu marks the layout you are on and offers **Save as new layout…** for a copy.
+
+- **Move or hide the account band on a ProjectX account.** The band with equity, the distance to
+  the maximum and daily loss limits and the goal can now be dragged anywhere over the chart and
+  stays where you put it. Its close button puts it away, and the View menu in the chart's corner
+  brings it back, as on the paper and Capital.com accounts. While it is away, the account's name
+  stays in the corner.
+
+- **Midorii asks before it closes over an open position.** When the account armed on the chart,
+  or a bot on a real account, still holds a position or a working order, closing the window
+  first says what is held and where. **Cancel** keeps the app open. A paper account is not asked
+  about, because it comes back as it was.
+
+- **Remove a recording you no longer need.** Settings now lists each recorded ProjectX
+  contract with its days and its size, and a **Remove** button that takes a second press. The
+  candles built from a recording stay in the data library and are removed there.
+
+- **Unexpected errors are written down.** A failure in the background of the app is appended to
+  `logs/errors.log` in the app's data folder, so it can still be read after a session that was
+  started without a terminal.
+
 ### Changed
 
 - **The Strategies tab leads with the settings.** Pick a strategy and its settings are right
@@ -230,19 +302,6 @@ Vela's — the charting library Midorii is built on and forked from.
 - **Bot settings preserve the selected bot during loading and saving.** Controls pause while
   settings load or save. Switching bots ignores late replies from the previous form, and a
   strategy whose saved settings cannot load keeps its own defaults with a visible error.
-
-- **Capital.com tells you what filled and what closed.** A pending order that fills, or a stop or
-  target that closes a position, now shows a message as well as the sound.
-
-- **A warning above the order button when the account stops answering.** The ticket on a ProjectX
-  or Capital.com account says that what it shows may be out of date. The order can still be sent.
-
-- **See and adjust the stop and target of a pending order.** A resting order now shows the stop
-  and target it will carry as dashed lines on the chart, with what each would be worth, and as
-  Stop and Target in the order list. On the paper account and on Capital.com orders placed from
-  Midorii you can drag either line, and dragging the entry takes both along at the same distance.
-  On ProjectX the lines are shown and follow the entry, but the gateway cannot change a bracket
-  on a waiting order, so to change one you cancel the order and place it again.
 
 - **Reloading bot history preserves usable data on failure.** Incomplete history responses
   leave the current bars and price intact. A reload cancelled by Stop cannot later report an
@@ -273,7 +332,112 @@ Vela's — the charting library Midorii is built on and forked from.
   protection its settings promise. _(Breaking: set both to 0 for a Capital.com bot, or run the
   bot on the paper account.)_
 
+- **Flatten also cancels your pending orders on ProjectX and Capital.com.** Until now it closed
+  the open position and left a waiting entry in place, which could fill after you believed you
+  were out.
+
 ### Fixed
+
+- **A market order with a stop and target no longer fails on a ProjectX account with Position
+  Brackets.** The gateway refuses an order that carries its own stop and target on such an
+  account, and the order used to be lost with the message that brackets cannot be used with
+  Position Brackets. Midorii now sends the market order without them and places the stop and the
+  target on the position as soon as it has filled, and tells you once that it did. The stop is
+  sized to what actually filled, and an order that has not filled within ten seconds is
+  cancelled. If the stop cannot be placed, the position is closed again instead of being left
+  open without one; if it cannot be closed either, you are told in capitals to close it on the
+  platform. This only applies to a market order on a contract with no open position; any other
+  order is still refused as before. Turning on Auto OCO Brackets on the platform sends the stop
+  and target together with the order again.
+
+- **A ProjectX account can be traded again after its contract expires.** An account remembers
+  the contract it was last traded on. Once that contract had expired, choosing the account
+  failed with "ProjectX has no contract matching…" whatever the chart was showing. The account
+  now opens on the contract on the chart, or asks for one when the chart is on another venue.
+
+- **Backtests, replays and the paper account settle several cases as they would have traded.**
+  _(Results of earlier runs can differ from a new run over the same data.)_ An exit the bar
+  already opened beyond, or a market close at the open, now fills there instead of behind a
+  stop the bar only reached later. A trailing stop the account arms by itself starts from the
+  prices the trade has seen; it could start from the close before the trade opened and stop
+  the trade out where it never traded. A reversal and a partial close charge each trade its
+  own share of the fees instead of all of them to the first. A reduce-only order on the same
+  side as the position is cancelled instead of adding to it. Inside a single one-minute bar
+  that reaches both a stop and a target, the stop fills first whichever order was placed
+  first. Where the one-minute history of a bar is incomplete, the bar is settled as a whole
+  instead of skipping a stop it reached.
+
+- **The first click after typing a price in the ticket counts.** A stop, target or entry price
+  is taken when you leave its box, and the line under it appeared then and pushed everything
+  below down — so a click on Buy or on a switch right after typing could land on nothing.
+
+- **Trading bots trade the Opening Range and Intraday Momentum strategies.** Both strategies only
+  recognised their setup once the bar after it existed, which a running bot never has, so a bot
+  never entered — while a backtest of the same strategy did. Each setup is now recognised on its
+  own bar, and each strategy plans its exit by the session's closing time instead of by where
+  the history runs out. An opening range is only taken when every bar of its opening minutes is
+  there: a history that starts after the open no longer produces a shortened range. On a day
+  that closes early the position is closed at the next bar instead.
+
+- **A bot running RSI Dip or Morning Book no longer acts on a candle that has not closed.** RSI
+  Dip read the session in progress as if it had already closed and could see a dip up to an hour
+  before the close that decides it; Morning Book read its 15-minute oscillator off a candle still
+  forming and could enter one bar early on a cross the finished candle does not make. Both now
+  read finished candles only, as a backtest always did. A session that closes early counts as
+  closed on the first bar after it.
+
+- **Stopping a parameter sweep works while its best settings are being checked.** A stop asked
+  for after the last combination had run was ignored, and the sweep was filed as finished.
+
+- **Backtests of futures and CFDs risk what the strategy was set to risk.** _(Results of earlier
+  runs on an instrument with a point value other than 1 differ from a new run: they risked that
+  many times too much.)_ A strategy's position size was handed to the account as if one unit
+  were one contract, so on NQ at 20 per point a 1% risk became a 20% one, in backtests, sweeps
+  and research jobs alike. Sizes are now turned into contracts the same way a running bot turns
+  them. Custom rule strategies did that conversion themselves and, in a bot, were converted a
+  second time; they now follow the same rule.
+
+- **A sweep range names the values you typed.** A range from 0.25 to 0.65 in steps of 0.1 ran
+  0.3 to 0.7, and steps written with an exponent all collapsed to zero.
+
+- **A backtest result keeps the market it was run on.** Changing the market, the timeframe or
+  the dates while a run was loading filed the result under the new choice, and changing them
+  afterwards relabelled a result that had not been run again.
+
+- **A ProjectX connection that stalls recovers by itself.** A request the gateway never
+  answered was waited on without limit, and every later request waited behind it, orders and
+  closes included. Requests now give up after 15 seconds. An order that got no answer is
+  reported as unanswered rather than refused, because it may still have arrived, and is never
+  sent a second time. The price feed and the account feed are also checked while they run: a
+  connection that has gone silent, as after the computer slept, is reopened instead of leaving
+  the chart and the open position frozen. When the price feed comes back, the candle that is
+  forming is read again, so what traded during the gap is not missing from it.
+
+- **Daily and weekly ProjectX candles form on the venue's own session.** The live candle of a
+  daily or weekly chart opened at midnight UTC, or on a Thursday, beside the candle the history
+  showed for the same session. It now continues the venue's candle.
+
+- **A ProjectX order placed a moment ago is not cancelled as a leftover.** When the account was
+  read between the venue accepting a pending order and the app receiving its answer, the order
+  was taken for a stop or target without a position and cancelled.
+
+- **Starting the app a second time brings the open window forward.** A second copy used to
+  start beside the first on the same data, so saved paper bots ran twice and both copies
+  rewrote the same accounts.
+
+- **Trades that close at the same moment all reach the live journal.** When two positions
+  closed together, or a bot and the chart recorded a trade at once, only one of them was kept
+  and the others were lost without a message. The same collision could reject a save of the
+  paper account, a finished run, a parked replay session, or the alert list. Each of these is
+  now written one after the other.
+
+- **A pending order on a ProjectX account survives a restart, and Cancel orders keeps your
+  stops.** A limit or stop entry you had placed was cancelled as a leftover when the app was
+  restarted or the market changed. **Cancel orders** now cancels only the orders waiting to get
+  in and leaves the stop and target of an open position standing, as it does on Capital.com. A
+  pending order dragged on the chart lands on a tradable price instead of being refused, and a
+  position built up with several protected orders keeps every stop and target at the size of the
+  position instead of selling more than it holds.
 
 - **The top bar fits a 1440 px window.** With a paper or broker account showing, the account
   figures pushed the window buttons 21 px past the edge, which cut off the close button and added
@@ -300,20 +464,8 @@ Vela's — the charting library Midorii is built on and forked from.
   later, or the new **Discard session** button (press twice) now returns you to the Replay tab, which
   offers a new session or one to pick up again, instead of showing the old one until the app was
   restarted.
-- **Flatten also cancels your pending orders on ProjectX and Capital.com.** Until now it closed
-  the open position and left a waiting entry in place, which could fill after you believed you
-  were out.
-
 
 - **Bot controls stay responsive during live updates.** Stop, the Live and Settings tabs,
-- **A pending order on a ProjectX account survives a restart, and Cancel orders keeps your
-  stops.** A limit or stop entry you had placed was cancelled as a leftover when the app was
-  restarted or the market changed. **Cancel orders** now cancels only the orders waiting to get
-  in and leaves the stop and target of an open position standing, as it does on Capital.com. A
-  pending order dragged on the chart lands on a tradable price instead of being refused, and a
-  position built up with several protected orders keeps every stop and target at the size of the
-  position instead of selling more than it holds.
-
   and bot selection keep accepting clicks while market prices update. Switching bots keeps
   the controls tied to the selected bot.
 
@@ -377,6 +529,16 @@ Vela's — the charting library Midorii is built on and forked from.
 - **The VWAP reversion strategy no longer slows a long-running bot down.** A bot on this
   strategy kept every candle it had ever seen, and after about a week on one-minute candles it
   stopped opening trades until it was restarted.
+
+- **A stop can be dragged into profit.** On an open position the stop line now goes past the
+  entry to lock in gains, instead of answering that a stop belongs on the losing side. It still
+  has to stay on the far side of the current price, since a stop beyond it would close the
+  position at once; the target keeps to the winning side.
+
+- **Overlapping trade labels no longer hide each other.** When a stop or target sits on the
+  entry, or close enough that their labels collide, the labels stack above and below one
+  another with a short line back to their level, so the open profit and loss stays readable.
+  The close button moves with its label.
 
 ## [v0.7.1]
 
@@ -469,16 +631,6 @@ Vela's — the charting library Midorii is built on and forked from.
 
 - **See what a trade would lose before you send it.** As soon as you enter a size in the trade
   ticket, the chart previews the order: a dashed entry, stop and target, each tagged with what it
-- **A stop can be dragged into profit.** On an open position the stop line now goes past the
-  entry to lock in gains, instead of answering that a stop belongs on the losing side. It still
-  has to stay on the far side of the current price, since a stop beyond it would close the
-  position at once; the target keeps to the winning side.
-
-- **Overlapping trade labels no longer hide each other.** When a stop or target sits on the
-  entry, or close enough that their labels collide, the labels stack above and below one
-  another with a short line back to their level, so the open profit and loss stays readable.
-  The close button moves with its label.
-
   comes to in money, with the stop's share of equity alongside. A market order's entry moves with
   the price; a limit or stop keeps its level, and starts at the current price when none was typed.
   Drag the stop or target on the chart to set them, pull a missing one out of a market entry, or

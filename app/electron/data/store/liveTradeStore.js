@@ -16,6 +16,7 @@
  */
 import { readFile, writeFile, rename, mkdir } from 'node:fs/promises';
 import path from 'node:path';
+import { serializeWrite } from './serializeWrite.js';
 
 const JOURNAL_FILE = 'live-trades.json';
 
@@ -54,12 +55,14 @@ export async function loadLiveTrades(dir) {
  * two reconciles in a row if one of them is slow, and a journal that double-counts is worse
  * than one that misses something — a wrong total is believed, a missing trade is noticed.
  */
-export async function appendLiveTrade(dir, trade) {
-  const trades = await loadLiveTrades(dir);
-  if (trades.some((t) => t.id === trade.id)) return { added: false, total: trades.length };
-  trades.push(trade);
-  await writeAtomic(journalFile(dir), { version: VERSION, trades });
-  return { added: true, total: trades.length };
+export function appendLiveTrade(dir, trade) {
+  return serializeWrite(dir, async () => {
+    const trades = await loadLiveTrades(dir);
+    if (trades.some((t) => t.id === trade.id)) return { added: false, total: trades.length };
+    trades.push(trade);
+    await writeAtomic(journalFile(dir), { version: VERSION, trades });
+    return { added: true, total: trades.length };
+  });
 }
 
 /**
@@ -70,22 +73,24 @@ export async function appendLiveTrade(dir, trade) {
  * entry the venue has already confirmed is settled, and settling it twice with a later
  * answer would let a retry rewrite a fact.
  */
-export async function settleLiveTrade(dir, id, actual) {
-  const trades = await loadLiveTrades(dir);
-  const trade = trades.find((t) => t.id === id);
-  if (!trade || !trade.estimated) return false;
-  if (typeof actual.exitPrice === 'number') trade.exitPrice = actual.exitPrice;
-  if (typeof actual.netPnl === 'number') trade.netPnl = actual.netPnl;
-  if (typeof actual.fees === 'number') trade.fees = actual.fees;
-  // The cash ledger's own denomination replaces the position's, which is the better answer
-  // about what the settled figures actually are.
-  if (typeof actual.currency === 'string' && actual.currency) trade.currency = actual.currency.toUpperCase();
-  trade.estimated = false;
-  await writeAtomic(journalFile(dir), { version: VERSION, trades });
-  return true;
+export function settleLiveTrade(dir, id, actual) {
+  return serializeWrite(dir, async () => {
+    const trades = await loadLiveTrades(dir);
+    const trade = trades.find((t) => t.id === id);
+    if (!trade || !trade.estimated) return false;
+    if (typeof actual.exitPrice === 'number') trade.exitPrice = actual.exitPrice;
+    if (typeof actual.netPnl === 'number') trade.netPnl = actual.netPnl;
+    if (typeof actual.fees === 'number') trade.fees = actual.fees;
+    // The cash ledger's own denomination replaces the position's, which is the better answer
+    // about what the settled figures actually are.
+    if (typeof actual.currency === 'string' && actual.currency) trade.currency = actual.currency.toUpperCase();
+    trade.estimated = false;
+    await writeAtomic(journalFile(dir), { version: VERSION, trades });
+    return true;
+  });
 }
 
 /** Empty the journal. Its own call, never a side effect of anything else. */
-export async function clearLiveTrades(dir) {
-  await writeAtomic(journalFile(dir), { version: VERSION, trades: [] });
+export function clearLiveTrades(dir) {
+  return serializeWrite(dir, () => writeAtomic(journalFile(dir), { version: VERSION, trades: [] }));
 }

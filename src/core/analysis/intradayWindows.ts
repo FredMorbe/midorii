@@ -65,6 +65,7 @@ const BOUNDARIES: Record<DayBoundaryId, BoundaryDef> = {
 export const DAY_BOUNDARY_IDS = Object.keys(BOUNDARIES) as readonly DayBoundaryId[];
 
 const DAY_MINUTES = 24 * 60;
+const MINUTE = 60_000;
 
 /** One trading day, with the returns of the windows that are supposed to predict each other. */
 export interface IntradayWindows {
@@ -85,12 +86,17 @@ export interface IntradayWindows {
      *  or when the bars do not cover it. */
     confirmReturn: number | null;
 
-    /** First and last bar of the traded window. */
-    tradeStartIndex: number;
-    tradeEndIndex: number;
-    /** What the traded window actually did, open to close. Reported for analysis — a strategy
+    /** First and last bar of the traded window SEEN SO FAR. Null while it has not opened — which
+     *  is the case on the bar a decision is made on. */
+    tradeStartIndex: number | null;
+    tradeEndIndex: number | null;
+    /** What the traded window did so far, open to close. Reported for analysis — a strategy
      *  cannot read it, because it only exists once the window is over. */
-    tradeReturn: number;
+    tradeReturn: number | null;
+    /** When the traded window, and the day, ends — in epoch ms, read off the clock. */
+    windowEnd: number;
+    /** How long one bar is, in ms. */
+    stepMs: number;
 
     /** Daily ATR over the previous days, known at this day's start. Null during warm-up. */
     atr: number | null;
@@ -205,6 +211,7 @@ export function detectIntradayWindows(
     if (days.length === 0) return [];
 
     const dailyAtr = dailyAtrSeries(bars, days, atrDays);
+    const stepMinutes = stepMinutesOf(bars);
     const out: IntradayWindows[] = [];
 
     for (let k = 0; k < days.length; k += 1) {
@@ -214,6 +221,8 @@ export function detectIntradayWindows(
          * bar before each offset, and the first bar of the traded window. */
         let signalEndBar = -1;
         let confirmStartBar = -1;
+        let lastBefore = -1;
+        let lastBeforeOffset = 0;
         let tradeStartBar = -1;
         let tradeEndBar = -1;
 
@@ -221,19 +230,22 @@ export function detectIntradayWindows(
             const { offset } = dayPositionOf(bars[i]!.time, def);
             if (offset < signalEndOffset) signalEndBar = i;
             if (offset < confirmStartOffset) confirmStartBar = i;
-            if (offset < tradeStartOffset) continue;
+            if (offset < tradeStartOffset) {
+                lastBefore = i;
+                lastBeforeOffset = offset;
+                continue;
+            }
             if (tradeStartBar < 0) tradeStartBar = i;
             tradeEndBar = i;
         }
 
-        // No traded window in the data, or no bar before it to act on.
-        if (tradeStartBar < 0 || tradeEndBar < 0 || tradeStartBar === day.startIndex) continue;
-
-        /* The bar an order goes on: the last one before the window opens. Not `tradeStartBar -
-         * 1` by arithmetic — with a gap in the data that could be a bar from another day — but
-         * it is the same index whenever the day is contiguous, which is the normal case. */
-        const actionIndex = tradeStartBar - 1;
-        if (actionIndex < day.startIndex) continue;
+        /* The bar an order goes on: the last one before the window opens, and only where it
+         * closes as the window opens. Known on that bar itself — waiting for the window's first
+         * bar would stamp the day on a bar where a bot, whose history ends at the bar that just
+         * closed, can never see it. A bar that ends short of the window, with a gap after it,
+         * is not one the window can be traded from. */
+        if (lastBefore < 0 || lastBeforeOffset + stepMinutes < tradeStartOffset) continue;
+        const actionIndex = lastBefore;
 
         /* From the previous day's close, which is the paper's baseline and the price the day
          * actually opened against. The first day in the data has none. */
@@ -254,14 +266,29 @@ export function detectIntradayWindows(
             endIndex: day.endIndex,
             signalReturn,
             confirmReturn,
-            tradeStartIndex: tradeStartBar,
-            tradeEndIndex: tradeEndBar,
-            tradeReturn: bars[tradeEndBar]!.close / bars[tradeStartBar]!.open - 1,
+            tradeStartIndex: tradeStartBar >= 0 ? tradeStartBar : null,
+            tradeEndIndex: tradeEndBar >= 0 ? tradeEndBar : null,
+            tradeReturn: tradeStartBar >= 0 ? bars[tradeEndBar]!.close / bars[tradeStartBar]!.open - 1 : null,
+            windowEnd: bars[actionIndex]!.time + (DAY_MINUTES - lastBeforeOffset) * MINUTE,
+            stepMs: stepMinutes * MINUTE,
             atr: k > 0 ? dailyAtr[k - 1]! : null,
         });
     }
 
     return out;
+}
+
+/** The shortest step between two bars, in minutes — what one bar is. */
+function stepMinutesOf(bars: readonly OHLCV[]): number {
+    let smallest = Infinity;
+    for (let i = 1; i < bars.length; i += 1) {
+        const d = bars[i]!.time - bars[i - 1]!.time;
+        if (d > 0 && d < smallest) smallest = d;
+    }
+    if (!Number.isFinite(smallest)) {
+        throw new Error('detectIntradayWindows: could not determine the bar duration — timestamps do not advance');
+    }
+    return smallest / MINUTE;
 }
 
 /** The bars of each trading day, in order. */

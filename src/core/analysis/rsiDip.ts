@@ -85,7 +85,8 @@ export function detectRsiDip(
 
     const { rsiLength, rsiThreshold, smaLength, sessionFromMin, sessionToMin, zone } = options;
     const clock = readBarClock(bars, zone);
-    const sessions = sessionBars(bars, clock, sessionFromMin, sessionToMin);
+    /* Settled only: a session that has not closed has no daily close to read a dip off. */
+    const sessions = sessionBars(bars, clock, sessionFromMin, sessionToMin, { settled: true });
 
     const dailyCloses = closes(sessions.bars);
     const reading = rsi(dailyCloses, rsiLength);

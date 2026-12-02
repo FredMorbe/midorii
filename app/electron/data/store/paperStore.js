@@ -18,6 +18,7 @@
  */
 import { readFile, writeFile, rename, mkdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { serializeWrite } from './serializeWrite.js';
 
 const ACCOUNT_FILE = 'account.json';
 
@@ -82,16 +83,18 @@ export async function saveAccount(dir, account) {
     ...(account.extra != null ? { extra: account.extra } : {}),
     savedAt: Date.now(),
   };
-  await writeAtomic(accountFile(dir), record);
+  await serializeWrite(dir, () => writeAtomic(accountFile(dir), record));
   return { savedAt: record.savedAt };
 }
 
 /** Throw the account away. Already gone is the outcome that was wanted. */
-export async function clearAccount(dir) {
-  try {
-    await unlink(accountFile(dir));
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
-  }
-  return true;
+export function clearAccount(dir) {
+  return serializeWrite(dir, async () => {
+    try {
+      await unlink(accountFile(dir));
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    return true;
+  });
 }

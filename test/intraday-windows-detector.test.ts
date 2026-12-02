@@ -177,3 +177,15 @@ describe('where the day is cut', () => {
         expect(days[0]!.tradeEndIndex).toBe(15);
     });
 });
+
+describe('when a day is known', () => {
+    it('on the bar before the traded window, even where the history ends there — a bot\'s every bar', () => {
+        const all = bars();
+        const full = detectIntradayWindows(all, OPTS)[3]!;
+        const cut = detectIntradayWindows(all.slice(0, full.index + 1), OPTS).find((d) => d.day === full.day);
+        expect(cut?.index).toBe(full.index);
+        expect(cut?.tradeStartIndex).toBeNull();
+        expect(cut?.windowEnd).toBe(full.windowEnd);
+        expect(full.windowEnd).toBe(Date.parse('2024-03-15T00:00:00Z'));
+    });
+});

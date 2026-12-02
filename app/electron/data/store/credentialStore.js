@@ -20,6 +20,7 @@
 import { readFile, writeFile, rename, mkdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { safeStorage } from 'electron';
+import { serializeWrite } from './serializeWrite.js';
 
 const CREDENTIALS_FILE = 'brokers.json';
 
@@ -132,31 +133,35 @@ export async function saveCredentials(dir, provider, { identifier = null, env, a
       + 'On Linux this usually means no keyring is running. Use a .env.local file instead.',
     );
   }
-  const record = (await readFileRecord(dir)) ?? { version: VERSION, brokers: {} };
   const privatePart = { apiKey };
   if (password != null) privatePart.password = password;
   if (secretKey != null) privatePart.secretKey = secretKey;
   const blob = safeStorage.encryptString(JSON.stringify(privatePart)).toString('base64');
-  record.brokers[provider] = {
-    ...extra,
-    identifier,
-    env: env === 'live' ? 'live' : 'demo',
-    secret: blob,
-    savedAt: Date.now(),
-  };
-  await writeAtomic(credentialsFile(dir), record);
+  await serializeWrite(dir, async () => {
+    const record = (await readFileRecord(dir)) ?? { version: VERSION, brokers: {} };
+    record.brokers[provider] = {
+      ...extra,
+      identifier,
+      env: env === 'live' ? 'live' : 'demo',
+      secret: blob,
+      savedAt: Date.now(),
+    };
+    await writeAtomic(credentialsFile(dir), record);
+  });
 }
 
 /** Forget one provider's credentials. */
-export async function clearCredentials(dir, provider) {
-  const record = await readFileRecord(dir);
-  if (!record?.brokers?.[provider]) return false;
-  delete record.brokers[provider];
-  if (Object.keys(record.brokers).length === 0) {
-    // Nothing left to keep — remove the file rather than leaving an empty shell behind.
-    await unlink(credentialsFile(dir)).catch(() => {});
+export function clearCredentials(dir, provider) {
+  return serializeWrite(dir, async () => {
+    const record = await readFileRecord(dir);
+    if (!record?.brokers?.[provider]) return false;
+    delete record.brokers[provider];
+    if (Object.keys(record.brokers).length === 0) {
+      // Nothing left to keep — remove the file rather than leaving an empty shell behind.
+      await unlink(credentialsFile(dir)).catch(() => {});
+      return true;
+    }
+    await writeAtomic(credentialsFile(dir), record);
     return true;
-  }
-  await writeAtomic(credentialsFile(dir), record);
-  return true;
+  });
 }

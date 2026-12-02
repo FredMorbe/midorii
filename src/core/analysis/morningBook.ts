@@ -90,7 +90,8 @@ export function detectMorningBook(
 
     const clock = readBarClock(bars, options.cell.zone);
 
-    const folded = bucketBars(bars, oscillatorStepMs);
+    /* Settled only: an oscillator bar still forming is not one a cross can be read off. */
+    const folded = bucketBars(bars, oscillatorStepMs, { settled: true });
     const oscillator = detectPhaseOscillator(folded.bars, options.oscillator);
     /* Mapped to the minute that completed each oscillator bar, and re-dated from the base
      * clock so both engines answer to one calendar. */

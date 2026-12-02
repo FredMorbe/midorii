@@ -148,3 +148,71 @@ describe('no registered strategy looks past the bar it is asked about', () => {
         });
     }
 });
+
+/**
+ * The question a bot actually asks, bar by bar: with history ending at bar `j`, does the build
+ * already hold every event the full build places at `j`?
+ *
+ * The cut points above are spread through the run, and an event that only appears once the bar
+ * AFTER it exists slips past all of them unless one happens to land on it. So this cuts the
+ * history exactly at each event's own bar instead — the one prefix that decides whether a bot,
+ * which only ever has history up to the bar that just closed, would ever see that event at all.
+ */
+/** Each of these builds a strategy dozens of times; under a full parallel run that takes seconds. */
+const SLOW = 60_000;
+
+describe('every event is there on the bar it is stamped with', () => {
+    /** Enough to exercise a detector across many sessions without building thousands of prefixes. */
+    const PER_NAME = 25;
+
+    for (const id of Object.keys(STRATEGIES)) {
+        it(`${id}: a build ending at an event's bar already contains that event`, () => {
+            const full = seriesOf(id, BARS.length);
+            const missing: string[] = [];
+            for (const [name, items] of Object.entries(full.events ?? {})) {
+                const sample = items.filter((_, k) => k % Math.max(1, Math.floor(items.length / PER_NAME)) === 0).slice(0, PER_NAME);
+                for (const event of sample) {
+                    const prefix = seriesOf(id, event.index + 1);
+                    const found = (prefix.events?.[name] ?? []).some((e) => (
+                        e.index === event.index && (e.startIndex ?? null) === (event.startIndex ?? null)
+                    ));
+                    if (!found) missing.push(`${name}@${event.index}`);
+                }
+            }
+            expect(missing, `${id}: events only visible once later bars exist`).toEqual([]);
+        }, SLOW);
+    }
+});
+
+/**
+ * The other direction: nothing a bot sees on its newest bar may turn out not to have happened.
+ *
+ * A detector that treats the bar still being built into a larger one — a session or a
+ * higher-timeframe candle that has not closed — as if it were complete reports an event on the
+ * newest bar that a longer history would not report there at all. The bot trades it; the
+ * backtest never sees it.
+ */
+describe('no event on the newest bar disappears once more bars follow', () => {
+    const CUTS = 40;
+
+    for (const id of Object.keys(STRATEGIES)) {
+        it(`${id}: every event a build places on its own last bar is one the full build has`, () => {
+            const full = seriesOf(id, BARS.length);
+            const phantom: string[] = [];
+            for (let k = 1; k <= CUTS; k += 1) {
+                const n = Math.floor((BARS.length - 1) * (k / (CUTS + 1)));
+                const prefix = seriesOf(id, n);
+                for (const [name, items] of Object.entries(prefix.events ?? {})) {
+                    for (const event of items) {
+                        if (event.index !== n - 1) continue;
+                        const there = (full.events?.[name] ?? []).some((e) => (
+                            e.index === event.index && (e.startIndex ?? null) === (event.startIndex ?? null)
+                        ));
+                        if (!there) phantom.push(`${name}@${event.index}`);
+                    }
+                }
+            }
+            expect(phantom, `${id}: events a bot would see that a longer history does not have`).toEqual([]);
+        }, SLOW);
+    }
+});

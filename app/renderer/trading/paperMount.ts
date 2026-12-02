@@ -250,6 +250,7 @@ export function mountPaperTrading(opts: PaperMountOptions): PaperMount {
          * changed from the dialog while the panel is on screen, and a ticket bracketed by
          * last week's numbers is worse than one bracketed by none. */
         brackets: () => bracketsOf(opts.settings()),
+        trailing: true,
         // The contract's own increment where the market states one; else warm from the
         // chart's metadata — see alerts/symbolTick.ts.
         tick: () => {

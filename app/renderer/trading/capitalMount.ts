@@ -1,4 +1,4 @@
-import { applyThemeTokens, ensureUIHost, injectStyles } from '../../../src/ui';
+import { applyThemeTokens, ensureUIHost } from '../../../src/ui';
 import { resolveTheme } from '../../../src/core/theme';
 import { mountTradeDock } from '../replay/tradeDock';
 import { mountTradeSidebar } from '../replay/tradeSidebar';
@@ -19,7 +19,7 @@ import type { PaperSettings } from './paperSettings';
 import { bracketsOf, riskOf } from './paperSettings';
 import { sessionState } from './riskLimits';
 import { flattenAll, wireProp } from './propBand';
-import { mountAccountBand, type AccountBand } from './accountBand';
+import { mountAccountBand, mountBandMark, type AccountBand } from './accountBand';
 import { installTradeHotkeys, loadHotkeys } from './hotkeys';
 import { tickSizeOf } from '../alerts/symbolTick';
 import { historyStats } from './accountStats';
@@ -51,33 +51,6 @@ import type { ThemeName, VelaTheme } from '../../../src';
  * chart flattens; the Trade menu names the account). The restore button in the corner brings
  * the whole thing back.
  */
-
-const STYLE_ID = 'midorii-live';
-const CSS = `
-/* What is left of the band once it is put away: the one thing on it that is true whether or
-   not anybody wants a band on their chart. Quiet in size and loud only in colour — a line of
-   small caps in the corner is not in the way of reading a chart, and on a real account it is
-   the difference between knowing and assuming. */
-.midorii-live-mark {
-    position: absolute;
-    top: calc(var(--vela-price-pane-top, 0px) + 10px + var(--midorii-card-drop, 0px));
-    right: calc(var(--vela-scale-gutter, 0px) + 10px + var(--midorii-overlay-inset, 0px));
-    z-index: 5;
-    /* The height of the buttons it stands beside, so the words sit on their centre line
-       rather than on their top edge. */
-    height: 24px;
-    display: flex;
-    align-items: center;
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-    color: var(--vela-fg-faint);
-    user-select: none;
-    cursor: default;
-}
-.midorii-live-mark[data-live="1"] { color: var(--vela-danger); }
-`;
 
 /** How often to ask whether the venue's ledgers have caught up with a reconstructed exit.
  *  Slow on purpose: they settle in minutes, and nothing here changes in between. */
@@ -216,6 +189,7 @@ export function mountCapitalTrading(opts: CapitalMountOptions): CapitalMount {
         risk: riskOf(opts.settings()),
         history: () => journalRows(journal),
         brackets: () => bracketsOf(opts.settings()),
+        trailing: true,
         // The venue's own increment for this instrument — see alerts/symbolTick.ts.
         tick: () => tickSizeOf(opts.epic) ?? null,
         /* The ladder. Everything it draws comes off the same controller the ticket reads, so
@@ -363,7 +337,6 @@ export function mountCapitalTrading(opts: CapitalMountOptions): CapitalMount {
     }));
 
     // ── the band that says which account this is ─────────────────────────
-    injectStyles(STYLE_ID, CSS, doc);
     const badgeTitle = opts.live
         ? 'Orders from this chart are real orders on a real account.'
         : 'Real prices, money that is not real. The Trade menu switches to the live account.';
@@ -478,17 +451,15 @@ export function mountCapitalTrading(opts: CapitalMountOptions): CapitalMount {
         /* Which account this is, in one word, for when the band is not on the chart. It is not a
          * smaller band and does not try to be: no figures, no controls, nothing to press — just
          * the fact that would otherwise leave with the band. */
-        const mark = doc.createElement('div');
-        mark.className = 'midorii-live-mark';
-        mark.dataset.live = opts.live ? '1' : '0';
-        mark.textContent = opts.live ? 'Live money' : 'Demo';
-        mark.title = opts.live
-            ? 'Orders from this chart are real orders on a real account. The account band is put '
-                + 'away — bring it back from the corner, or from Settings → Customization.'
-            : 'Real prices, money that is not real. The account band is put away — bring it back '
-                + 'from the corner, or from Settings → Customization.';
-        mark.hidden = true;
-        cell.appendChild(mark);
+        const mark = mountBandMark(cell, {
+            live: opts.live,
+            text: opts.live ? 'Live money' : 'Demo',
+            title: opts.live
+                ? 'Orders from this chart are real orders on a real account. The account band is put '
+                    + 'away — bring it back from the corner, or from Settings → Customization.'
+                : 'Real prices, money that is not real. The account band is put away — bring it back '
+                    + 'from the corner, or from Settings → Customization.',
+        });
 
         /* Buy / size / Sell on the plot, the same panel a replay and a paper account get — see
          * `quickPanel.ts`. */

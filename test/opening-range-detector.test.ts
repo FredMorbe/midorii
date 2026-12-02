@@ -192,3 +192,23 @@ describe('sessions', () => {
             .toThrow(/unknown session "tokyo"/);
     });
 });
+
+describe('when a range is known', () => {
+    it('on its own last bar, even where the history ends there — which is a bot\'s every bar', () => {
+        const all = bars();
+        // History up to and including 09:34 on the test day: the range's last bar.
+        const cut = all.findIndex((b) => b.time === open930(14) + 4 * MIN) + 1;
+        const ranges = detectOpeningRanges(all.slice(0, cut), OPTS);
+        const today = ranges.find((r) => r.day === '2024-03-14');
+        expect(today?.index).toBe(cut - 1);
+        expect(today?.sessionClose).toBe(Date.parse('2024-03-14T20:00:00Z'));
+        expect(today?.stepMs).toBe(MIN);
+    });
+
+    it('not at all where the history starts after the open', () => {
+        // From 09:32: three of the five opening minutes, which is not the range asked for.
+        const late = session(14, TREND_UP, 200).slice(2);
+        const ranges = detectOpeningRanges([...session(11, FLAT, 100), ...late], OPTS);
+        expect(ranges.find((r) => r.day === '2024-03-14')).toBeUndefined();
+    });
+});

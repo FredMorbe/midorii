@@ -34,6 +34,45 @@ export interface SessionAggregation extends Aggregation {
     days: string[];
 }
 
+/**
+ * Only bars that are over — what a strategy may act on.
+ *
+ * Without it the last aggregate is whatever has been folded so far, which is what a chart wants
+ * to draw. A strategy must not read it: on a history that ends inside a bar — a bot's, on every
+ * bar — that bar would count as closed, and a signal read off it can be one the finished bar
+ * does not give. With it, an aggregate is stamped with the first source bar from which it is
+ * known to be over: its own last bar where that bar closes at the aggregate's end, otherwise the
+ * next source bar after it (a gap, or a session that closed early), and left out where there is
+ * none yet.
+ */
+export interface AggregateOptions {
+    settled?: boolean;
+}
+
+/** The shortest step between two bars — what one source bar is. */
+function sourceStepMs(bars: readonly OHLCV[]): number {
+    let smallest = Infinity;
+    for (let i = 1; i < bars.length; i += 1) {
+        const d = bars[i]!.time - bars[i - 1]!.time;
+        if (d > 0 && d < smallest) smallest = d;
+    }
+    return smallest;
+}
+
+/** Re-stamp or drop each aggregate by whether its last source bar reaches its end. */
+function settle<T extends Aggregation>(agg: T, sourceCount: number, reachesEnd: (k: number) => boolean, extra: (keep: number[]) => Partial<T> = () => ({})): T {
+    const keep: number[] = [];
+    const sourceEnd: number[] = [];
+    for (let k = 0; k < agg.bars.length; k += 1) {
+        const last = agg.sourceEnd[k]!;
+        if (reachesEnd(k)) sourceEnd.push(last);
+        else if (last + 1 < sourceCount) sourceEnd.push(last + 1);
+        else continue;
+        keep.push(k);
+    }
+    return { ...agg, bars: keep.map((k) => agg.bars[k]!), sourceEnd, ...extra(keep) };
+}
+
 function fold(target: OHLCV, bar: OHLCV): void {
     target.high = Math.max(target.high, bar.high);
     target.low = Math.min(target.low, bar.low);
@@ -50,7 +89,7 @@ function fold(target: OHLCV, bar: OHLCV): void {
  * of 30- and 45-minute zones aside, none of which lists index futures). Above that it is UTC
  * alignment, and a 4-hour bucket is then not the one a New York chart draws.
  */
-export function bucketBars(bars: readonly OHLCV[], stepMs: number): Aggregation {
+export function bucketBars(bars: readonly OHLCV[], stepMs: number, opts: AggregateOptions = {}): Aggregation {
     if (!(stepMs > 0)) throw new Error(`bucketBars: step must be positive, got ${stepMs}`);
 
     const out: OHLCV[] = [];
@@ -70,7 +109,10 @@ export function bucketBars(bars: readonly OHLCV[], stepMs: number): Aggregation 
         sourceEnd[sourceEnd.length - 1] = i;
     }
 
-    return { bars: out, sourceEnd };
+    const agg = { bars: out, sourceEnd };
+    if (!opts.settled) return agg;
+    const step = sourceStepMs(bars);
+    return settle(agg, bars.length, (k) => bars[agg.sourceEnd[k]!]!.time + step >= out[k]!.time + stepMs);
 }
 
 /**
@@ -89,6 +131,7 @@ export function sessionBars(
     clock: BarClock,
     fromMin: number,
     toMin: number,
+    opts: AggregateOptions = {},
 ): SessionAggregation {
     const out: OHLCV[] = [];
     const sourceEnd: number[] = [];
@@ -112,5 +155,9 @@ export function sessionBars(
         sourceEnd[sourceEnd.length - 1] = i;
     }
 
-    return { bars: out, sourceEnd, days };
+    const agg = { bars: out, sourceEnd, days };
+    if (!opts.settled) return agg;
+    const stepMin = sourceStepMs(bars) / 60_000;
+    return settle(agg, bars.length, (k) => clock.openMinutes[agg.sourceEnd[k]!]! + stepMin >= toMin,
+        (keep) => ({ days: keep.map((k) => days[k]!) }));
 }

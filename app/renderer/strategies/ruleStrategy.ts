@@ -117,7 +117,8 @@ function buildRule(rule: RuleStrategy, params: StrategyParams, bars: readonly OH
                 const required = Math.max(1, Math.ceil((sizing.minSize ?? 0) / sizing.sizeStep - 1e-9));
                 if (units / sizing.sizeStep + 1e-9 < required) return;
             } else if (!(units > 0) || units < (sizing.minSize ?? 0)) return;
-            ctx.order({ side: long ? 'buy' : 'sell', type: 'market', size: units,
+            // Handed over in price units, like every strategy: the account turns them into contracts.
+            ctx.order({ side: long ? 'buy' : 'sell', type: 'market', size,
                 bracket: { stopDistance: distance, targetDistance: distance * Number(params.rrr) }, tag: rule.id });
         },
     };

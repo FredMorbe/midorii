@@ -476,7 +476,12 @@ export class PaperController implements TradingController {
         if (target != null) assertOrderLevel('target', order.side, price, target);
         const bracket = stop == null && target == null
             ? null
-            : { ...(stop != null ? { stopLoss: stop } : {}), ...(target != null ? { takeProfit: target } : {}) };
+            : {
+                ...(stop != null ? { stopLoss: stop } : {}),
+                ...(target != null ? { takeProfit: target } : {}),
+                // A stop asked to trail still trails from wherever it was dragged to.
+                ...(stop != null && order.bracket?.trailStop ? { trailStop: true } : {}),
+            };
         const amended = this.session.modifyOrder(orderId, { bracket });
         if (!amended) throw new Error('The account would not change that order.');
         this.settled();

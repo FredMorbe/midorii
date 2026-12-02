@@ -67,9 +67,12 @@
     "dev": "vite",
     "mcp": "node app/mcp/server.mjs",
     "mcp:setup": "node scripts/setup-mcp.mjs",
+    "kronos:setup": "node scripts/setup-kronos.mjs",
     "app": "concurrently -k -n VITE,ELECTRON -c cyan,green \"npm run dev\" \"wait-on tcp:5301 && electron .\"",
     "start": "electron .",
     "build:search": "node scripts/build-search.mjs",
+    "build:app": "vite build && npm run build:search",
+    "start:build": "npm run build:app && electron . --use-build",
     "preapp": "npm run build:search",
     "prestart": "npm run build:search",
     "pretest": "npm run build:search"

@@ -163,7 +163,49 @@ const CSS = `
 }
 .midorii-band-menu label:hover { background: var(--vela-hover); }
 .midorii-band-menu input { accent-color: var(--vela-accent); margin: 0; }
+
+/* What is left of a venue band once it is put away: the one thing on it that is true whether or
+   not anybody wants a band on their chart. Quiet in size and loud only in colour — a line of
+   small caps in the corner is not in the way of reading a chart, and on a real account it is
+   the difference between knowing and assuming. */
+.midorii-live-mark {
+    position: absolute;
+    top: calc(var(--vela-price-pane-top, 0px) + 10px + var(--midorii-card-drop, 0px));
+    right: calc(var(--vela-scale-gutter, 0px) + 10px + var(--midorii-overlay-inset, 0px));
+    z-index: 5;
+    /* The height of the buttons it stands beside, so the words sit on their centre line
+       rather than on their top edge. */
+    height: 24px;
+    display: flex;
+    align-items: center;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--vela-fg-faint);
+    user-select: none;
+    cursor: default;
+}
+.midorii-live-mark[hidden] { display: none !important; }
+.midorii-live-mark[data-live="1"] { color: var(--vela-danger); }
 `;
+
+/**
+ * The line a venue band leaves in its corner while it is put away — which account, in one or two
+ * words, and nothing to press. Mounted hidden; the band's visibility decides when it shows.
+ */
+export function mountBandMark(cell: HTMLElement, opts: { live: boolean; text: string; title: string }): HTMLElement {
+    const doc = cell.ownerDocument;
+    injectStyles(STYLE_ID, CSS, doc);
+    const mark = doc.createElement('div');
+    mark.className = 'midorii-live-mark';
+    mark.dataset.live = opts.live ? '1' : '0';
+    mark.textContent = opts.text;
+    mark.title = opts.title;
+    mark.hidden = true;
+    cell.appendChild(mark);
+    return mark;
+}
 
 /** One figure the band can show. `value` is read fresh on every repaint. */
 export interface BandColumn {

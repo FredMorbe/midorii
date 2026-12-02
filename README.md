@@ -26,8 +26,21 @@
 Midorii is an Electron desktop app that runs on your machine. It combines charts with
 market replay, backtesting, strategy and pattern research, alerts, and trading bots. It
 trades on paper or live through the connected venues (Binance Spot, Bybit, Capital and
-ProjectX). Start it with `start.bat` on Windows. Midorii is built on a fork of Vela™,
-the charting library described below.
+ProjectX). Midorii is built on a fork of Vela™, the charting library described below.
+
+## Running Midorii
+
+Midorii runs from this checkout. You need [Node.js](https://nodejs.org) 20 or newer.
+
+| To do this | Windows | Any platform |
+| --- | --- | --- |
+| Start the app with live reload | `start.bat` | `npm run app` |
+| Start the app from a production build | `start.bat /build` | `npm run start:build` |
+
+The first start installs the dependencies. Only one copy of Midorii runs at a time: a second
+start brings the open window forward. Your data stays on your machine, outside the checkout.
+See [Working in the Midorii app](docs/user/desktop-app.md) for the app itself and for where
+its data and its error log are kept.
 
 ## Vela™ charting library
 
@@ -182,9 +195,12 @@ including the [plugin SDK](docs/contributing/plugin-sdk.md).
 
 ```bash
 npm install
+npm run app          # the Midorii app: vite on http://localhost:5301 plus Electron
+npm run start:build  # the Midorii app from a production build of its renderer
 npm run playground   # vite playground on http://localhost:5190
 npm test             # vitest
-npm run build        # tsup → dist/
+npm run build        # the Vela library: tsup → dist/
+npm run build:app    # the Midorii renderer: vite → app/dist/
 ```
 
 ## License and attribution

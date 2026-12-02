@@ -74,6 +74,8 @@ export interface OrderBracket {
     takeProfit?: number;
     stopDistance?: number;
     targetDistance?: number;
+    /** Trail the stop at the distance it was placed from the fill, from the fill on. */
+    trailStop?: boolean;
 }
 
 export interface OrderSpec {

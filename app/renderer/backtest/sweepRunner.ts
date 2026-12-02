@@ -246,7 +246,7 @@ export async function runSweep(options: SweepOptions): Promise<SweepRun> {
      * key is the parameters, so reusing the training one here would hand these runs the
      * training period's detections. */
     const testCache: DetectionCache = new Map();
-    const verify = (entry: SweepEntry): SweepEntry => {
+    const verifyOne = (entry: SweepEntry): SweepEntry => {
         if (testBars.length === 0) return entry;
         const result = runBacktest({
             bars: testBars,
@@ -260,6 +260,21 @@ export async function runSweep(options: SweepOptions): Promise<SweepRun> {
         });
         return { ...entry, outOfSample: summarizeBacktest(result) };
     };
+    /* The check runs on its own and can take as long as the training did, so a stop asked for
+     * during it is honoured here too, and the thread is let go between runs so the request can
+     * arrive at all. A sweep stopped half-way through verifying is not a finished one. */
+    const verifyAll = async (entries: readonly SweepEntry[]): Promise<SweepEntry[]> => {
+        const out: SweepEntry[] = [];
+        for (const entry of entries) {
+            if (shouldStop?.()) throw new SweepCancelled();
+            out.push(verifyOne(entry));
+            await breathe();
+        }
+        return out;
+    };
+    const best = await verifyAll(ends.best);
+    const worst = await verifyAll(ends.worst);
+    if (shouldStop?.()) throw new SweepCancelled();
 
     return {
         strategy: strategyId,
@@ -291,8 +306,8 @@ export async function runSweep(options: SweepOptions): Promise<SweepRun> {
         results,
         rankedCount: ranked.length,
         excludedCount: excluded.length,
-        best: ends.best.map(verify),
-        worst: ends.worst.map(verify),
+        best,
+        worst,
         overlapping: ends.overlapping,
         elapsedMs: Date.now() - startedAt,
         resolution: baseBars && baseBars.length > 0 ? 'intrabar' : 'pessimistic',

@@ -31,6 +31,13 @@ describe('the paper account on disk', () => {
         expect('extra' in back).toBe(false);
     });
 
+    it('accepts saves that overlap, and keeps the last one', async () => {
+        await Promise.all(
+            Array.from({ length: 8 }, (_, i) => saveAccount(dir, { symbol: 'a', session: { broker: {}, n: i } })),
+        );
+        expect((await loadAccount(dir)).session.n).toBe(7);
+    });
+
     it('throws the account away on clear', async () => {
         await saveAccount(dir, { symbol: 'a', session: { broker: {} } });
         await clearAccount(dir);

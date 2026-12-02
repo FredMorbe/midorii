@@ -44,14 +44,16 @@
  */
 export const MAX_COMBINATIONS = 100_000;
 
-/** How many decimals a step implies, so 0.05 gives 2 and 1 gives 0. */
-function decimalsOf(step) {
-  const text = String(step);
-  const dot = text.indexOf('.');
-  if (dot === -1) return 0;
-  // Exponent notation ("1e-7") has no decimals to count this way.
-  if (text.includes('e') || text.includes('E')) return 10;
-  return text.length - dot - 1;
+/**
+ * How many decimals a number is written with, so 0.05 gives 2 and 1 gives 0.
+ *
+ * Exponent notation is read too: `1e-7` is seven decimals, and `2.5e-7` eight.
+ */
+function decimalsOf(value) {
+  const [mantissa, exponent = '0'] = String(value).toLowerCase().split('e');
+  const dot = mantissa.indexOf('.');
+  const own = dot === -1 ? 0 : mantissa.length - dot - 1;
+  return Math.max(0, own - Number(exponent));
 }
 
 function round(value, decimals) {
@@ -77,7 +79,9 @@ export function expandRange({ from, to, step }) {
     throw new Error(`expandRange: to (${to}) is before from (${from})`);
   }
 
-  const decimals = decimalsOf(step);
+  /* The finer of the two: a range from 0.25 in steps of 0.1 names 0.25, 0.35, … and rounding
+   * those to the step's single decimal would name different values and run past the end. */
+  const decimals = Math.max(decimalsOf(step), decimalsOf(from));
   const span = to - from;
   /* A hair of tolerance so a range that lands exactly on its end still includes it:
    * (3 - 1.2) / 0.1 is 17.999999999999996 in binary floating point, and flooring that

@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { approveWindowClose, guardWindowClose } from '../app/electron/windowCloseGuard.js';
+import {
+  approveWindowClose, cancelWindowClose, guardWindowClose, holdWindowClose, resumeWindowClose,
+} from '../app/electron/windowCloseGuard.js';
 
 class FakeWindow {
   handlers = new Map();
@@ -46,6 +48,45 @@ describe('the renderer shutdown handshake', () => {
 
     expect(win.closeCalls).toBe(2);
     expect(win.destroyed).toBe(true);
+  });
+
+  it('waits for as long as the person takes to answer a question about closing', async () => {
+    vi.useFakeTimers();
+    try {
+      const win = new FakeWindow();
+      guardWindowClose(win, 25);
+      win.close();
+      holdWindowClose(win);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(win.destroyed).toBe(false);
+
+      // Answered yes: the shutdown work gets the usual time, and no more.
+      resumeWindowClose(win);
+      await vi.advanceTimersByTimeAsync(25);
+      expect(win.destroyed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stays open when the close is called off, and asks again on the next close', async () => {
+    vi.useFakeTimers();
+    try {
+      const win = new FakeWindow();
+      guardWindowClose(win, 25);
+      win.close();
+      holdWindowClose(win);
+      cancelWindowClose(win);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(win.destroyed).toBe(false);
+
+      win.close();
+      expect(win.webContents.send).toHaveBeenCalledTimes(2);
+      approveWindowClose(win);
+      expect(win.destroyed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('releases the window after the fallback timeout if the renderer never answers', async () => {

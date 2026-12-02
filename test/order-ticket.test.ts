@@ -404,3 +404,15 @@ describe('the size the venue would actually take', () => {
         expect(plan.capped).toBe(true);
     });
 });
+
+describe('a ticket whose stop trails', () => {
+    it('asks the order to trail its stop', () => {
+        const draft = { ...emptyTicket(), stopLoss: 95, trailStop: true };
+        expect(ticketOrder(draft, 'buy', 1).bracket).toEqual({ stopLoss: 95, trailStop: true });
+    });
+
+    it('asks nothing of an order with no stop to trail', () => {
+        const draft = { ...emptyTicket(), takeProfit: 110, trailStop: true };
+        expect(ticketOrder(draft, 'buy', 1).bracket).toEqual({ takeProfit: 110 });
+    });
+});

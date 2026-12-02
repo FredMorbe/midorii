@@ -5,6 +5,7 @@ import type { DetectionCache } from './detection';
 import { RANGE_FAKEOUT_STRATEGY } from './rangeFakeout';
 import { NQ_AMD_WICK_1M, NQ_AMD_WICK_3M } from './nqAmdWick';
 import { AMD_CYCLES_STRATEGY } from './amdCycles';
+import { AMD_FABLE_STRATEGY } from './amdFable';
 import { AMD_FVG_STRATEGY } from './amdFvg';
 import { AW_REVERSAL_STRATEGY } from './awReversal';
 import { CRT_STRATEGY } from './crt';
@@ -38,6 +39,7 @@ import type { RuleStrategy } from '../../../shared/strategies/rules.js';
 export const STRATEGIES: Record<string, StrategySpec> = {
     rangefakeout: RANGE_FAKEOUT_STRATEGY,
     amdcycles: AMD_CYCLES_STRATEGY,
+    amdfable: AMD_FABLE_STRATEGY,
     amdfvg: AMD_FVG_STRATEGY,
     awreversal: AW_REVERSAL_STRATEGY,
     crt: CRT_STRATEGY,

@@ -17,6 +17,7 @@
  */
 import { readFile, open, rename, mkdir, unlink, readdir } from 'node:fs/promises';
 import path from 'node:path';
+import { serializeWrite } from './serializeWrite.js';
 
 /** The shape this version writes. Version 2 adds guards and live-broker ownership. */
 const VERSION = 2;
@@ -235,7 +236,8 @@ export async function saveBotAccount(dir, id, account) {
     ...(strategy ? { strategy } : {}),
     savedAt: Date.now(),
   };
-  await writeAtomic(accountFile(dir, id), record);
+  const file = accountFile(dir, id);
+  await serializeWrite(file.toLowerCase(), () => writeAtomic(file, record));
   return { savedAt: record.savedAt };
 }
 

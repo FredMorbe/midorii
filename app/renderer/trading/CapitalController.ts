@@ -216,6 +216,14 @@ export class CapitalController implements TradingController {
      * {@link protect} for what happens then.
      */
     private readonly trailDistances = new Map<string, number>();
+    /**
+     * Deals asked to trail their stop once filled — by the position's deal id for a market entry,
+     * by the working order's for a resting one — with when it was asked. The stop goes out as a
+     * level with the order, so the position is protected from the first moment; it is turned into
+     * the venue's own trail once the position is read with that stop on it. Lost on a restart,
+     * which leaves the fixed stop standing — the safe way to lose it.
+     */
+    private readonly trailAfterFill = new Map<string, number>();
     private dealing: CapitalDealing | null;
     /** Plans by the order's deal id, and which of them the venue has listed at least once. */
     private readonly plans = new Map<string, PlannedLevels>();
@@ -514,6 +522,7 @@ export class CapitalController implements TradingController {
             what,
             (confirmation) => {
                 if (confirmation.accepted && confirmation.dealId) this.openedHere.add(confirmation.dealId);
+                if (confirmation.accepted && confirmation.dealId && spec.bracket?.trailStop) this.trailAfterFill.set(confirmation.dealId, Date.now());
                 this.resolveCreatedDeal(confirmation, 'position');
                 created?.(confirmation);
             },
@@ -556,6 +565,7 @@ export class CapitalController implements TradingController {
                 /* First, because `resolveCreatedDeal` can throw and the plan is true either way. */
                 if (confirmation.accepted && confirmation.dealId) {
                     this.rememberPlan(confirmation.dealId, spec.bracket?.stopLoss ?? null, spec.bracket?.takeProfit ?? null);
+                    if (spec.bracket?.trailStop) this.trailAfterFill.set(confirmation.dealId, Date.now());
                 }
                 this.resolveCreatedDeal(confirmation, 'order');
                 created?.(confirmation);
@@ -827,6 +837,37 @@ export class CapitalController implements TradingController {
     }
 
     /**
+     * Turn the fixed stop of a deal asked to trail into the venue's trail, at the distance the
+     * stop stands from the fill. Waits for a read that shows the position with its stop on it;
+     * a request older than an hour is dropped — the order was cancelled or never filled.
+     */
+    private trailFilled(rows: ReadonlyArray<{ position: { dealId: string; level: number; stopLevel?: number | null; workingOrderId?: string | null; trailingStop?: boolean } }>): void {
+        if (this.trailAfterFill.size === 0) return;
+        for (const row of rows) {
+            const { dealId, level, stopLevel, workingOrderId, trailingStop } = row.position;
+            const key = this.trailAfterFill.has(dealId) ? dealId
+                : workingOrderId && this.trailAfterFill.has(workingOrderId) ? workingOrderId : null;
+            if (key == null || trailingStop === true) continue;
+            if (stopLevel == null || !(Math.abs(level - stopLevel) > 0)) continue;
+            this.trailAfterFill.delete(key);
+            const distance = Math.abs(level - stopLevel);
+            /* After this read has settled: trailing is an instruction of its own, sent through
+             * the same queue as any other, and the position it addresses must be the one drawn. */
+            setTimeout(() => {
+                const position = this.live.find((p) => p.dealId === dealId);
+                if (!position) return;
+                try {
+                    this.setTrailing(distance, position.id);
+                } catch (e) {
+                    this.notify(`The ${this.epic} stop could not be set to trail — it stays where it is. ${e instanceof Error ? e.message : String(e)}`, 'error');
+                }
+            }, 0);
+        }
+        const stale = Date.now() - 60 * 60_000;
+        for (const [key, at] of this.trailAfterFill) if (at < stale) this.trailAfterFill.delete(key);
+    }
+
+    /**
      * Trail the stop `distance` behind the market, keeping the target where it is.
      *
      * The venue's own trailing stop — it follows the price on the venue's side, whether or not
@@ -1092,6 +1133,7 @@ export class CapitalController implements TradingController {
                 }
             }
 
+            this.trailFilled(marketPositions);
             const before = this.live;
             const firstRead = this.lastReadAt === 0;
             this.live = marketPositions

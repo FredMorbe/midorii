@@ -848,3 +848,241 @@ describe('ProjectX reconnection', () => {
         }
     });
 });
+
+describe('ProjectX request deadlines', () => {
+    const FUNDED = { id: 20274534, name: 'EXPRESS-V2-CT-209461', balance: 238.06, canTrade: true, simulated: true };
+    const timedOut = (): Error => new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+    const hasDeadline = (call: unknown[] | undefined): boolean => (call?.[1] as RequestInit | undefined)?.signal instanceof AbortSignal;
+
+    it('puts a deadline on the login and on the read behind it', async () => {
+        const fetch = vi.spyOn(globalThis, 'fetch')
+            .mockResolvedValueOnce(session())
+            .mockResolvedValueOnce(ok({ contracts: [], success: true, errorCode: 0 }));
+        await px.projectXContracts('NQ');
+        expect(hasDeadline(fetch.mock.calls[0])).toBe(true);
+        expect(hasDeadline(fetch.mock.calls[1])).toBe(true);
+    });
+
+    it('puts a deadline on an order, on the hub negotiate and on a credentials test', async () => {
+        const fetch = vi.spyOn(globalThis, 'fetch')
+            .mockResolvedValueOnce(session())
+            .mockResolvedValueOnce(ok({ accounts: [FUNDED], success: true, errorCode: 0 }))
+            .mockResolvedValueOnce(ok({ orderId: 1, success: true, errorCode: 0, errorMessage: null }))
+            .mockResolvedValueOnce(session())
+            .mockResolvedValueOnce(ok({ accounts: [FUNDED], success: true, errorCode: 0 }))
+            .mockResolvedValueOnce(negotiated());
+        await px.projectXSelectAccount(FUNDED.id);
+        await px.projectXPlaceOrder({ contractId: CONTRACT, side: 'buy', type: 'market', size: 1 });
+        await px.projectXProbe({ userName: 'trader', apiKey: 'key' });
+        const pending = px.projectXSubscribeQuotes(CONTRACT, () => {});
+        await raiseSocket();
+        (await pending)();
+        expect(fetch.mock.calls).toHaveLength(6);
+        expect(fetch.mock.calls.every(hasDeadline)).toBe(true);
+    });
+
+    it('says an order that got no answer may still have arrived, rather than calling it refused', async () => {
+        const fetch = vi.spyOn(globalThis, 'fetch')
+            .mockResolvedValueOnce(session())
+            .mockResolvedValueOnce(ok({ accounts: [FUNDED], success: true, errorCode: 0 }));
+        await px.projectXSelectAccount(FUNDED.id);
+        fetch.mockRejectedValueOnce(timedOut());
+        await expect(px.projectXPlaceOrder({ contractId: CONTRACT, side: 'buy', type: 'market', size: 1 }))
+            .rejects.toThrow(/may still have arrived/);
+        // One attempt only: asking again could be the second order.
+        expect(fetch.mock.calls).toHaveLength(3);
+    });
+
+    it('logs in again after a login that got no answer, instead of waiting on it for good', async () => {
+        const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(timedOut());
+        await expect(px.projectXContracts('NQ')).rejects.toThrow();
+        fetch.mockResolvedValueOnce(session()).mockResolvedValueOnce(ok({ contracts: [], success: true, errorCode: 0 }));
+        await expect(px.projectXContracts('NQ')).resolves.toEqual([]);
+    });
+});
+
+describe('ProjectX keep-alive', () => {
+    const serverPing = (socket: FakeSocket): void => { socket.onmessage?.({ data: `{"type":6}${SEP}` }); };
+    const pings = (socket: FakeSocket): number => socket.records().filter((r) => r.type === 6).length;
+
+    it('pings the market hub, which drops a client it has not heard from', async () => {
+        vi.useFakeTimers();
+        try {
+            const { socket } = await feedFor('1');
+            expect(pings(socket)).toBe(0);
+            await vi.advanceTimersByTimeAsync(15_000);
+            expect(pings(socket)).toBe(1);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('reopens a market stream that has gone silent without closing', async () => {
+        vi.useFakeTimers();
+        try {
+            const { socket } = await feedFor('1');
+            vi.spyOn(globalThis, 'fetch').mockResolvedValue(negotiated());
+            // No close event ever arrives: the machine slept, or the network dropped the route.
+            socket.close = () => { socket.readyState = 3; };
+            await vi.advanceTimersByTimeAsync(70_000);
+            expect(FakeSocket.instances.length).toBeGreaterThan(1);
+            const reopened = FakeSocket.instances[1]!;
+            reopened.onopen?.();
+            reopened.completeHandshake();
+            expect(reopened.records().map((r) => r.target)).toContain('SubscribeContractTrades');
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('takes nothing more from a stream it has given up on', async () => {
+        vi.useFakeTimers();
+        try {
+            const { socket, bars } = await feedFor('1');
+            vi.spyOn(globalThis, 'fetch').mockResolvedValue(negotiated());
+            socket.close = () => { socket.readyState = 3; };
+            await vi.advanceTimersByTimeAsync(70_000);
+            socket.push('GatewayTrade', [CONTRACT, [print(100, 1, '01')]]);
+            expect(bars).toHaveLength(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('leaves a quiet stream alone while the hub is still answering', async () => {
+        vi.useFakeTimers();
+        try {
+            const { socket } = await feedFor('1');
+            for (let i = 0; i < 12; i += 1) {
+                await vi.advanceTimersByTimeAsync(10_000);
+                serverPing(socket);
+            }
+            expect(FakeSocket.instances).toHaveLength(1);
+            expect(socket.readyState).toBe(1);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('gives up on a hub that opens and never answers the handshake', async () => {
+        vi.useFakeTimers();
+        try {
+            vi.spyOn(globalThis, 'fetch')
+                .mockResolvedValueOnce(session())
+                .mockResolvedValueOnce(negotiated());
+            const pending = px.projectXSubscribeQuotes(CONTRACT, () => {});
+            const refused = expect(pending).rejects.toThrow(/did not answer/);
+            await vi.waitFor(() => expect(FakeSocket.instances.length).toBe(1));
+            FakeSocket.instances[0]!.onopen?.();
+            await vi.advanceTimersByTimeAsync(15_000);
+            await refused;
+            expect(FakeSocket.instances[0]!.readyState).toBe(3);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('pings the account hub and reopens it when it goes silent', async () => {
+        vi.useFakeTimers();
+        try {
+            vi.spyOn(globalThis, 'fetch')
+                .mockResolvedValueOnce(session())
+                .mockImplementation(async () => negotiated());
+            const pending = px.projectXSubscribeUser(() => {});
+            const socket = await raiseSocket();
+            await pending;
+            await vi.advanceTimersByTimeAsync(15_000);
+            expect(pings(socket)).toBe(1);
+            socket.close = () => { socket.readyState = 3; };
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(FakeSocket.instances.length).toBeGreaterThan(1);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+});
+
+describe('ProjectX session across a change of credentials', () => {
+    const FUNDED = { id: 20274534, name: 'EXPRESS-V2-CT-209461', balance: 238.06, canTrade: true, simulated: true };
+
+    it('does not keep a session that was still signing in under the previous key', async () => {
+        let answerLogin: (res: Response) => void = () => {};
+        const fetch = vi.spyOn(globalThis, 'fetch')
+            .mockImplementationOnce(() => new Promise<Response>((resolve) => { answerLogin = resolve; }));
+        const reading = px.projectXContracts('NQ');
+        const refused = expect(reading).rejects.toThrow(/changed/);
+        px.configureProjectX({ userName: 'other', apiKey: 'other-key', live: false });
+        answerLogin(session());
+        await refused;
+
+        fetch.mockResolvedValueOnce(session()).mockResolvedValueOnce(ok({ contracts: [], success: true, errorCode: 0 }));
+        await px.projectXContracts('NQ');
+        // Signed in again, as the new login: the old session's token was never taken.
+        expect(String(fetch.mock.calls[1]![0])).toContain('/api/Auth/loginKey');
+        expect(String(fetch.mock.calls[1]![1]?.body)).toContain('other');
+    });
+
+    it('signs in again after an order was turned away for an expired session', async () => {
+        const fetch = vi.spyOn(globalThis, 'fetch')
+            .mockResolvedValueOnce(session())
+            .mockResolvedValueOnce(ok({ accounts: [FUNDED], success: true, errorCode: 0 }));
+        await px.projectXSelectAccount(FUNDED.id);
+        fetch.mockResolvedValueOnce(new Response('', { status: 401 }));
+        await expect(px.projectXPlaceOrder({ contractId: CONTRACT, side: 'buy', type: 'market', size: 1 })).rejects.toThrow();
+        const before = fetch.mock.calls.length;
+        fetch.mockResolvedValueOnce(session())
+            .mockResolvedValueOnce(ok({ orderId: 9, success: true, errorCode: 0, errorMessage: null }));
+        await expect(px.projectXPlaceOrder({ contractId: CONTRACT, side: 'buy', type: 'market', size: 1 }))
+            .resolves.toEqual({ orderId: 9 });
+        expect(String(fetch.mock.calls[before]![0])).toContain('/api/Auth/loginKey');
+    });
+
+    it('says a rate limit is one, rather than a bare status', async () => {
+        vi.spyOn(globalThis, 'fetch')
+            .mockResolvedValueOnce(session())
+            .mockResolvedValueOnce(new Response('', { status: 429 }));
+        await expect(px.projectXContracts('NQ')).rejects.toThrow(/too many requests/i);
+    });
+});
+
+describe('ProjectX forming bar and the venue clock', () => {
+    it('builds a daily bar on the session the venue opened it at, not on midnight UTC', async () => {
+        const open = Math.floor((Date.now() - 5 * 3_600_000) / 60_000) * 60_000;
+        const seed = [row(new Date(open).toISOString(), 100, 110, 90, 105, 1_000)];
+        const { socket, bars } = await feedFor('D', seed);
+        socket.push('GatewayTrade', [CONTRACT, [{ price: 108, volume: 2, timestamp: new Date().toISOString() }]]);
+        expect(bars[0]).toEqual({ time: open, open: 100, high: 110, low: 90, close: 108, volume: 1_002 });
+    });
+
+    it('opens the next daily bar a day after that session open', async () => {
+        const open = Math.floor((Date.now() - 5 * 3_600_000) / 60_000) * 60_000;
+        const { socket, bars } = await feedFor('D', [row(new Date(open).toISOString(), 100, 110, 90, 105, 1_000)]);
+        const next = open + 24 * 3_600_000;
+        socket.push('GatewayTrade', [CONTRACT, [{ price: 120, volume: 1, timestamp: new Date(next + 1_000).toISOString() }]]);
+        expect(bars[0]).toEqual({ time: next, open: 120, high: 120, low: 120, close: 120, volume: 1 });
+    });
+
+    it('reads the forming bar again once the stream is back, so the gap is not missing from it', async () => {
+        const openTime = Math.floor(Date.now() / 60_000) * 60_000;
+        const at = new Date(openTime).toISOString();
+        const { socket, bars } = await feedFor('1', [row(at, 50, 60, 40, 55, 300)]);
+        vi.useFakeTimers();
+        try {
+            // What traded while the stream was down: a new high, and more volume.
+            vi.spyOn(globalThis, 'fetch')
+                .mockResolvedValueOnce(negotiated())
+                .mockResolvedValueOnce(barsBody([row(at, 50, 70, 40, 66, 500)]));
+            socket.close();
+            await vi.advanceTimersByTimeAsync(2_000);
+            await vi.waitFor(() => expect(FakeSocket.instances.length).toBe(2));
+            const reopened = FakeSocket.instances[1]!;
+            reopened.onopen?.();
+            reopened.completeHandshake();
+            await vi.advanceTimersByTimeAsync(10);
+            reopened.push('GatewayTrade', [CONTRACT, [{ price: 58, volume: 2, timestamp: new Date(openTime + 1_000).toISOString() }]]);
+            expect(bars[bars.length - 1]).toEqual({ time: openTime, open: 50, high: 70, low: 40, close: 58, volume: 502 });
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+});

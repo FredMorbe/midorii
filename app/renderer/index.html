@@ -3,6 +3,13 @@
     <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <!-- This page can place orders through its bridge, so only the app's own scripts may
+             run in it: nothing inline, nothing from another origin. Styles stay open because
+             the chart kit sets them inline; connections stay open to the venues' own hosts. -->
+        <meta
+            http-equiv="Content-Security-Policy"
+            content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https: wss:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'"
+        />
         <title>Midorii</title>
         <link rel="icon" type="image/png" href="./assets/midorii-logo.png" />
         <style>

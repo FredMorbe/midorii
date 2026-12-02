@@ -541,6 +541,33 @@ describe('ProjectX working orders', () => {
         c.stop();
     });
 
+    it('does not sweep an entry the venue lists before the app has its answer', async () => {
+        /* The venue accepts the order, and a read of the account lands before the answer that
+         * carries its id does. For that one read it is an order nobody has claimed. */
+        let listed = false;
+        let answer: (value: { orderId: number }) => void = () => {};
+        const api = bridge({
+            positions: vi.fn(async () => []),
+            openOrders: vi.fn(async () => (listed
+                ? [order({ id: 77, type: 1, side: 0, limitPrice: 28_800, stopPrice: null })]
+                : [])),
+            placeOrder: vi.fn(() => { listed = true; return new Promise<{ orderId: number }>((resolve) => { answer = resolve; }); }),
+        });
+        const { c } = await controllerWith(api);
+        c.order({ side: 'buy', size: 1, type: 'limit', limitPrice: 28_800 });
+        const reads = api.openOrders.mock.calls.length;
+        ringUserHub();
+        await vi.waitFor(() => expect(api.openOrders.mock.calls.length).toBeGreaterThan(reads));
+        await vi.waitFor(() => expect(c.readAt()).toBeGreaterThan(0));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(api.cancelOrder).not.toHaveBeenCalled();
+
+        answer({ orderId: 77 });
+        await vi.waitFor(() => expect(c.orders().map((o) => o.id)).toEqual([77]));
+        expect(api.cancelOrder).not.toHaveBeenCalled();
+        c.stop();
+    });
+
     it('does not read a working entry as the target of a position', async () => {
         let placed = false;
         const api = bridge({
@@ -1357,5 +1384,300 @@ describe('ProjectX: the stop and target planned on a resting entry', () => {
         } finally {
             delete (globalThis as { localStorage?: unknown }).localStorage;
         }
+    });
+});
+
+describe('ProjectX: an entry whose stop trails', () => {
+    it('replaces the bracket stop with a trailing stop once the entry has filled', async () => {
+        let filled = false;
+        const api = bridge({
+            positions: vi.fn(async () => (filled
+                ? [position({ size: 1, averagePrice: 29_000, creationTimestamp: new Date().toISOString() })]
+                : [])),
+            openOrders: vi.fn(async () => (filled ? [order({ id: 501, size: 1, stopPrice: 28_990 })] : [])),
+            placeOrder: vi.fn(async () => { filled = true; return { orderId: 77 }; }),
+        });
+        const { c } = await controllerWith(api);
+        c.mark(29_000);
+        c.order({ side: 'buy', size: 1, type: 'market', bracket: { stopLoss: 28_990, trailStop: true } });
+
+        await vi.waitFor(() => expect(api.placeOrder).toHaveBeenCalledTimes(2));
+        expect((api.placeOrder.mock.calls[1] as unknown[])[0]).toMatchObject({ side: 'sell', size: 1, type: 'trailingStop', trailPrice: 28_990 });
+        await vi.waitFor(() => expect(api.cancelOrder).toHaveBeenCalledWith(501));
+        c.stop();
+    });
+
+    it('leaves a position alone that was there before the entry was sent', async () => {
+        const api = bridge({
+            positions: vi.fn(async () => [position({ size: 1, creationTimestamp: '2026-09-11T12:00:00+00:00' })]),
+            openOrders: vi.fn(async () => [order({ id: 501, size: 1, stopPrice: 28_900 })]),
+            placeOrder: vi.fn(async () => ({ orderId: 78 })),
+        });
+        const { c } = await controllerWith(api);
+        c.mark(29_000);
+        c.order({ side: 'buy', size: 1, type: 'limit', limitPrice: 28_950, bracket: { stopLoss: 28_940, trailStop: true } });
+        await vi.waitFor(() => expect(api.placeOrder).toHaveBeenCalledTimes(1));
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        expect(api.placeOrder).toHaveBeenCalledTimes(1);
+        c.stop();
+    });
+});
+
+/**
+ * An account with Position Brackets on refuses every order that carries its own stop and
+ * target. A refusal is an order that was never placed, so the market order is sent again
+ * without them and the stop and target go on what filled.
+ */
+describe('ProjectX: a market order on an account that refuses brackets', () => {
+    const REFUSAL = 'ProjectX refused to buy 1 NQU6 — Brackets cannot be used with Position Brackets. You must enable Auto OCO Brackets.';
+
+    /**
+     * A venue that refuses the bracketed order, fills the plain one, and lists what it holds.
+     * `later` answers the instructions after the market order, in the order they are sent.
+     */
+    function venue(later: Array<() => unknown> = [], over: Record<string, unknown> = {}) {
+        let filled = false;
+        let calls = 0;
+        const resting: unknown[] = [];
+        const api = bridge({
+            positions: vi.fn(async () => (filled ? [position({ size: 1, averagePrice: 29_000 })] : [])),
+            openOrders: vi.fn(async () => resting),
+            placeOrder: vi.fn(async () => {
+                calls += 1;
+                if (calls === 1) throw new Error(REFUSAL);
+                if (calls === 2) { filled = true; return { orderId: 77 }; }
+                const next = later[calls - 3];
+                if (next) return next();
+                return { orderId: 100 + calls };
+            }),
+            ...over,
+        });
+        return { api, resting };
+    }
+
+    const sentOrders = (api: ReturnType<typeof bridge>) => api.placeOrder.mock.calls.map((call) => (call as unknown[])[0]);
+
+    it('sends it again without brackets, then places the stop and the target on the fill', async () => {
+        const { api } = venue();
+        const { c, notes } = await controllerWith(api);
+        c.mark(29_000);
+        c.order({ side: 'buy', size: 1, type: 'market', bracket: { stopLoss: 28_900, takeProfit: 29_200 } });
+        await vi.waitFor(() => expect(api.placeOrder).toHaveBeenCalledTimes(4));
+
+        const sent = sentOrders(api);
+        expect(sent[0]).toMatchObject({ type: 'market', stopLossTicks: 400, takeProfitTicks: 800 });
+        expect(sent[1]).toMatchObject({ type: 'market', side: 'buy', size: 1 });
+        expect(sent[1]).not.toHaveProperty('stopLossTicks');
+        expect(sent[1]).not.toHaveProperty('takeProfitTicks');
+        expect(sent[2]).toMatchObject({ type: 'stop', side: 'sell', size: 1, stopPrice: 28_900 });
+        expect(sent[3]).toMatchObject({ type: 'limit', side: 'sell', size: 1, limitPrice: 29_200 });
+        expect(api.closePosition).not.toHaveBeenCalled();
+        // The refusal was handled, not shown: only the explanation of why, once, as information.
+        expect(notes.filter(([kind]) => kind === 'error')).toEqual([]);
+        expect(notes.some(([kind, message]) => kind === 'info' && /Auto OCO Brackets/.test(message))).toBe(true);
+        c.stop();
+    });
+
+    it('measures a distance from the price the fill really got', async () => {
+        const { api } = venue();
+        const { c } = await controllerWith(api);
+        c.mark(29_010);
+        c.order({ side: 'buy', size: 1, type: 'market', bracket: { stopDistance: 25, targetDistance: 50 } });
+        await vi.waitFor(() => expect(api.placeOrder).toHaveBeenCalledTimes(4));
+        const sent = sentOrders(api);
+        // The fill is at 29_000 in the venue above, whatever the last trade said.
+        expect(sent[2]).toMatchObject({ type: 'stop', stopPrice: 28_975 });
+        expect(sent[3]).toMatchObject({ type: 'limit', limitPrice: 29_050 });
+        c.stop();
+    });
+
+    it('protects a short the other way round', async () => {
+        let filled = false;
+        let calls = 0;
+        const api = bridge({
+            positions: vi.fn(async () => (filled ? [position({ type: 2, size: 1, averagePrice: 29_000 })] : [])),
+            placeOrder: vi.fn(async () => {
+                calls += 1;
+                if (calls === 1) throw new Error(REFUSAL);
+                if (calls === 2) filled = true;
+                return { orderId: 70 + calls };
+            }),
+        });
+        const { c } = await controllerWith(api);
+        c.mark(29_000);
+        c.order({ side: 'sell', size: 1, type: 'market', bracket: { stopLoss: 29_100, takeProfit: 28_800 } });
+        await vi.waitFor(() => expect(api.placeOrder).toHaveBeenCalledTimes(4));
+        const sent = sentOrders(api);
+        expect(sent[2]).toMatchObject({ type: 'stop', side: 'buy', stopPrice: 29_100 });
+        expect(sent[3]).toMatchObject({ type: 'limit', side: 'buy', limitPrice: 28_800 });
+        c.stop();
+    });
+
+    it('does not fall back on any other refusal', async () => {
+        const api = bridge({
+            placeOrder: vi.fn(async () => { throw new Error('ProjectX refused to buy 1 NQU6 — Insufficient margin'); }),
+        });
+        const { c, notes } = await controllerWith(api);
+        c.mark(29_000);
+        c.order({ side: 'buy', size: 1, type: 'market', bracket: { stopLoss: 28_900 } });
+        await vi.waitFor(() => expect(notes.some(([kind]) => kind === 'error')).toBe(true));
+        expect(api.placeOrder).toHaveBeenCalledTimes(1);
+        c.stop();
+    });
+
+    it('does not fall back when the order timed out — it may be in', async () => {
+        const api = bridge({
+            placeOrder: vi.fn(async () => {
+                throw new Error('ProjectX did not answer within 15s when asked to buy 1 NQU6. The instruction may still have arrived — check the account before sending it again.');
+            }),
+        });
+        const { c, notes } = await controllerWith(api);
+        c.mark(29_000);
+        c.order({ side: 'buy', size: 1, type: 'market', bracket: { stopLoss: 28_900 } });
+        await vi.waitFor(() => expect(notes.some(([kind]) => kind === 'error')).toBe(true));
+        expect(api.placeOrder).toHaveBeenCalledTimes(1);
+        c.stop();
+    });
+
+    it('does not fall back for a resting entry — there is no fill to wait for', async () => {
+        const api = bridge({ placeOrder: vi.fn(async () => { throw new Error(REFUSAL); }) });
+        const { c, notes } = await controllerWith(api);
+        c.mark(29_000);
+        c.order({ side: 'buy', size: 1, type: 'limit', limitPrice: 28_900, bracket: { stopLoss: 28_800 } });
+        await vi.waitFor(() => expect(notes.some(([kind, message]) => kind === 'error' && /Position Brackets/.test(message))).toBe(true));
+        expect(api.placeOrder).toHaveBeenCalledTimes(1);
+        c.stop();
+    });
+
+    it('sends nothing when the contract is not flat, and says why', async () => {
+        const api = bridge({
+            positions: vi.fn(async () => [position({ size: 1 })]),
+            placeOrder: vi.fn(async () => { throw new Error(REFUSAL); }),
+        });
+        const { c, notes } = await controllerWith(api);
+        c.mark(29_000);
+        c.order({ side: 'buy', size: 1, type: 'market', bracket: { stopLoss: 28_900 } });
+        await vi.waitFor(() => expect(notes.some(([kind, message]) => kind === 'error' && /not flat/.test(message))).toBe(true));
+        // Only the bracketed attempt that was refused: no plain market order followed it.
+        expect(api.placeOrder).toHaveBeenCalledTimes(1);
+        c.stop();
+    });
+
+    it('closes the position again when its stop cannot be placed', async () => {
+        const { api } = venue([() => { throw new Error('ProjectX refused to set the stop — Invalid stop price.'); }]);
+        const { c, notes } = await controllerWith(api);
+        c.mark(29_000);
+        c.order({ side: 'buy', size: 1, type: 'market', bracket: { stopLoss: 28_900, takeProfit: 29_200 } });
+        await vi.waitFor(() => expect(api.closePosition).toHaveBeenCalledWith(CONTRACT));
+        // No target went out on a position that had no stop.
+        expect(api.placeOrder).toHaveBeenCalledTimes(3);
+        await vi.waitFor(() => expect(notes.some(([kind, message]) => kind === 'error' && /closed again/.test(message))).toBe(true));
+        c.stop();
+    });
+
+    it('says in capitals that a position is open without a stop when it cannot be closed either', async () => {
+        const { api } = venue([() => { throw new Error('ProjectX refused to set the stop — Invalid stop price.'); }], {
+            closePosition: vi.fn(async () => { throw new Error('gateway down'); }),
+        });
+        const { c, notes } = await controllerWith(api);
+        c.mark(29_000);
+        c.order({ side: 'buy', size: 1, type: 'market', bracket: { stopLoss: 28_900 } });
+        await vi.waitFor(() => expect(notes.some(([kind, message]) => kind === 'error' && /OPEN WITHOUT A STOP/.test(message))).toBe(true));
+        c.stop();
+    });
+
+    it('keeps the position when a stop whose answer was lost turns out to be resting', async () => {
+        const { api, resting } = venue([() => {
+            resting.push(order({ id: 900, type: 4, side: 1, size: 1, stopPrice: 28_900 }));
+            throw new Error('ProjectX did not answer within 15s when asked to set the stop.');
+        }]);
+        const { c } = await controllerWith(api);
+        c.mark(29_000);
+        c.order({ side: 'buy', size: 1, type: 'market', bracket: { stopLoss: 28_900, takeProfit: 29_200 } });
+        await vi.waitFor(() => expect(api.placeOrder).toHaveBeenCalledTimes(4));
+        expect(api.closePosition).not.toHaveBeenCalled();
+        c.stop();
+    });
+
+    it('leaves the position open, with its stop, when only the target is refused', async () => {
+        const { api } = venue([() => ({ orderId: 501 }), () => { throw new Error('ProjectX refused to set the target — Invalid limit price.'); }]);
+        const { c, notes } = await controllerWith(api);
+        c.mark(29_000);
+        c.order({ side: 'buy', size: 1, type: 'market', bracket: { stopLoss: 28_900, takeProfit: 29_200 } });
+        await vi.waitFor(() => expect(notes.some(([kind, message]) => kind === 'error' && /target could not be placed/.test(message))).toBe(true));
+        expect(api.closePosition).not.toHaveBeenCalled();
+        c.stop();
+    });
+
+    it('cancels an order that does not fill in time, and places no stop for it', async () => {
+        let calls = 0;
+        const api = bridge({
+            placeOrder: vi.fn(async () => {
+                calls += 1;
+                if (calls === 1) throw new Error(REFUSAL);
+                return { orderId: 77 };
+            }),
+        });
+        const { c, notes } = await controllerWith(api);
+        c.mark(29_000);
+        vi.useFakeTimers({ toFake: ['setTimeout'] });
+        try {
+            c.order({ side: 'buy', size: 1, type: 'market', bracket: { stopLoss: 28_900 } });
+            await vi.advanceTimersByTimeAsync(11_000);
+        } finally {
+            vi.useRealTimers();
+        }
+        await vi.waitFor(() => expect(api.cancelOrder).toHaveBeenCalledWith(77));
+        await vi.waitFor(() => expect(notes.some(([kind, message]) => kind === 'error' && /nothing is open/.test(message))).toBe(true));
+        expect(api.placeOrder).toHaveBeenCalledTimes(2);
+        c.stop();
+    });
+
+    it('protects only what filled when the order filled in part', async () => {
+        let calls = 0;
+        const api = bridge({
+            positions: vi.fn(async () => (calls >= 2 ? [position({ size: 1, averagePrice: 29_000 })] : [])),
+            placeOrder: vi.fn(async () => {
+                calls += 1;
+                if (calls === 1) throw new Error(REFUSAL);
+                return { orderId: 77 };
+            }),
+        });
+        const { c } = await controllerWith(api);
+        c.mark(29_000);
+        vi.useFakeTimers({ toFake: ['setTimeout'] });
+        try {
+            c.order({ side: 'buy', size: 3, type: 'market', bracket: { stopLoss: 28_900 } });
+            await vi.advanceTimersByTimeAsync(11_000);
+        } finally {
+            vi.useRealTimers();
+        }
+        await vi.waitFor(() => expect(api.placeOrder).toHaveBeenCalledTimes(3));
+        // The rest of the order is cancelled, and the stop is for the one contract that is held.
+        expect(api.cancelOrder).toHaveBeenCalledWith(77);
+        expect(sentOrders(api)[2]).toMatchObject({ type: 'stop', size: 1 });
+        c.stop();
+    });
+
+    it('refuses a second protected order while the first is still being given its stop', async () => {
+        let calls = 0;
+        let release: () => void = () => {};
+        const api = bridge({
+            placeOrder: vi.fn(async () => {
+                calls += 1;
+                // The bracketed attempts are refused; the first order's market leg (call 2) is held back so it is still in flight.
+                if (calls === 1 || calls === 3) throw new Error(REFUSAL);
+                await new Promise<void>((resolve) => { release = resolve; });
+                return { orderId: 77 };
+            }),
+        });
+        const { c, notes } = await controllerWith(api);
+        c.mark(29_000);
+        c.order({ side: 'buy', size: 1, type: 'market', bracket: { stopLoss: 28_900 } });
+        await vi.waitFor(() => expect(api.placeOrder).toHaveBeenCalledTimes(2));
+        c.order({ side: 'buy', size: 1, type: 'market', bracket: { stopLoss: 28_900 } });
+        await vi.waitFor(() => expect(notes.some(([kind, message]) => kind === 'error' && /still being given its stop/.test(message))).toBe(true));
+        release();
+        c.stop();
     });
 });

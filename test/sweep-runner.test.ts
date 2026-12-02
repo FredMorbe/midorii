@@ -165,6 +165,23 @@ describe('a sweep', () => {
         expect(seen).toBe(2);
     });
 
+    it('stops when asked during the out-of-sample check too, rather than reporting a finished sweep', async () => {
+        let seen = 0;
+        await expect(runSweep({
+            strategy: 'silverbullet',
+            ranges: { rrr: { from: 1, to: 3, step: 1 } },
+            base: {},
+            bars: bars(6),
+            from: FIRST_SHIFT - DAY,
+            to: FIRST_SHIFT + 10 * DAY,
+            stepMs: STEP,
+            trainFraction: 0.5,
+            onProgress: () => { seen++; },
+            // Asked for once every training run is done — while the winners are being verified.
+            shouldStop: () => seen >= 3,
+        })).rejects.toBeInstanceOf(SweepCancelled);
+    });
+
     it('refuses a sweep with nothing to sweep', async () => {
         await expect(sweep(20, { ranges: {} })).rejects.toThrow(/no ranges/);
     });

@@ -39,8 +39,11 @@ import { forEachCell } from './shell/eachCell';
 import { shareChartDoc } from './shell/sharedChartDoc';
 import { paletteOf, type AppStyle, type AppThemeName } from './shell/themes';
 import { installTradeMenu } from './trading/tradeMode';
+import { closingQuestion } from './trading/accountMarkets';
+import { askConfirm } from './shell/askConfirm';
 import { installAlerts } from './alerts/installAlerts';
 import { installQuotes } from './quotes/installQuotes';
+import { registerKronosIndicator } from './forecast/kronosIndicator';
 import { symbolProvider, symbolTicker } from './alerts/alertTypes';
 import { installLayouts } from './layouts/installLayouts';
 import { installSymbolOrder } from './watchlist/installSymbolOrder';
@@ -153,6 +156,10 @@ const CHART_MARKET = { symbol: 'binance:BTCUSDT', timeframe: '60' };
 /* One chart document for every mode: dress the chart here and the bot's and the replay's
  * are dressed with it. The market stays this tab's own — see shell/sharedChartDoc.ts. */
 const chartDoc = shareChartDoc('chart', CHART_MARKET, { grid: true });
+
+/* Before the workspace exists: a chart restored with this indicator on it looks the type
+ * up while it is being built. */
+registerKronosIndicator((request) => window.midori.forecast.kronos(request));
 
 const workspace = new VelaWorkspace(chartHost, {
     layout: '1',
@@ -383,7 +390,11 @@ installSymbolOrder(workspace, watchlist.store);
 
 /* Named layouts of the Chart tab — the grid, the markets, the indicators and the drawings,
  * saved under a name and loaded again from the top bar or the command palette. */
-const layouts = installLayouts(workspace, (ctx) => !isReplayContext(ctx) && !isBotContext(ctx));
+const layouts = installLayouts(
+    workspace,
+    (ctx) => !isReplayContext(ctx) && !isBotContext(ctx),
+    () => currentTab === 'chart',
+);
 
 /* The command palette (Ctrl+K): every tab, the theme, the symbol search and the watchlist's
  * markets in one filter, and Ctrl+1..8 straight to a tab. What it lists is read as it opens. */
@@ -425,8 +436,15 @@ mountCommandPalette({
                 run: () => void workspace.pickSymbol().then((symbol) => { if (symbol) workspace.active.setSymbol(symbol); }),
             });
             list.push({
+                id: 'layout.save-current',
+                title: layouts.store.current ? `Save layout "${layouts.store.current.name}"` : 'Save layout',
+                group: 'Layouts',
+                keywords: 'layout save chart settings ctrl+s',
+                run: () => void layouts.save(workspace.root),
+            });
+            list.push({
                 id: 'layout.save',
-                title: 'Save layout…',
+                title: 'Save layout as…',
                 group: 'Layouts',
                 keywords: 'layout save grid',
                 run: () => void layouts.saveAs(workspace.root),
@@ -864,10 +882,45 @@ void botEngine.load()
 /* The main process holds the close until every bot runtime has been flushed. Definitions stay
  * enabled, and no position is closed: a running paper bot resumes on the next start. */
 let closing = false;
+
+/**
+ * Whether to go on closing. Asked only where a real account still holds something: the chart's
+ * armed account, and every bot on a venue. A paper account is the app's own and comes back.
+ */
+async function mayClose(): Promise<boolean> {
+    const held = [];
+    const chart = trading.held();
+    if (chart) held.push(chart);
+    for (const bot of botEngine.list()) {
+        if (bot.venue === 'paper') continue;
+        const runner = botEngine.displayRunner(bot.id);
+        if (!runner) continue;
+        held.push({ account: `Bot “${bot.name}”`, ticker: bot.symbol, positions: runner.openPositions(), orders: runner.restingOrders() });
+    }
+    const question = closingQuestion(held);
+    if (!question) return true;
+    window.midori.window.askingBeforeClose();
+    return askConfirm(document.body, 'Close Midorii?', question, 'Close anyway');
+}
+
 window.midori.window.onCloseRequested(() => {
     if (closing) return;
     closing = true;
-    void botEngine.shutdown()
-        .catch((err: unknown) => console.error('[midorii] could not finish stopping the trading bots', err))
-        .finally(() => window.midori.window.readyToClose());
+    void mayClose()
+        .then((go) => {
+            if (!go) {
+                closing = false;
+                window.midori.window.cancelClose();
+                return undefined;
+            }
+            window.midori.window.confirmClose();
+            return botEngine.shutdown()
+                .catch((err: unknown) => console.error('[midorii] could not finish stopping the trading bots', err))
+                .finally(() => window.midori.window.readyToClose());
+        })
+        .catch((err: unknown) => {
+            /* A question that could not be asked must not leave a window that cannot be shut. */
+            console.error('[midorii] could not ask before closing', err);
+            window.midori.window.readyToClose();
+        });
 });

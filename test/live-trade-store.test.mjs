@@ -31,6 +31,26 @@ describe('the journal on disk', () => {
         expect((await loadLiveTrades(dir)).map((t) => t.id)).toEqual(['a', 'b']);
     });
 
+    it('keeps every trade when several close at the same moment', async () => {
+        // Two positions closed by one reconcile, or a bot and the chart, reach the store together.
+        const results = await Promise.all(
+            Array.from({ length: 8 }, (_, i) => appendLiveTrade(dir, trade({ id: `t${i}` }))),
+        );
+        expect(results.every((r) => r.added)).toBe(true);
+        expect((await loadLiveTrades(dir)).map((t) => t.id).sort()).toEqual(['t0', 't1', 't2', 't3', 't4', 't5', 't6', 't7']);
+    });
+
+    it('does not lose a trade that closes while another is being settled', async () => {
+        await appendLiveTrade(dir, trade({ id: 'a', estimated: true }));
+        await Promise.all([
+            settleLiveTrade(dir, 'a', { netPnl: 7 }),
+            appendLiveTrade(dir, trade({ id: 'b' })),
+        ]);
+        const stored = await loadLiveTrades(dir);
+        expect(stored.map((t) => t.id)).toEqual(['a', 'b']);
+        expect(stored[0]).toMatchObject({ netPnl: 7, estimated: false });
+    });
+
     it('refuses the same closure twice', async () => {
         expect((await appendLiveTrade(dir, trade())).added).toBe(true);
         // Two overlapping reads can both notice the same position is gone.

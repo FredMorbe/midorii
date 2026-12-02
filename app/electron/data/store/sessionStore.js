@@ -21,6 +21,7 @@
  */
 import { readFile, writeFile, rename, mkdir, readdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { serialized } from './serializeWrite.js';
 
 /** Guards against a runaway loop filling the disk. */
 const MAX_SESSIONS = 200;
@@ -127,7 +128,7 @@ export async function listSessions(dir) {
  * same afternoon down twice should leave one entry, not a trail of them, and
  * the person who saved it under a name expects to find that name.
  */
-export async function saveSession(dir, session) {
+export const saveSession = serialized(async function saveSession(dir, session) {
   const id = session.id && SAFE_ID.test(session.id) ? session.id : newId();
   const record = { ...session, id, savedAt: Date.now() };
 
@@ -149,14 +150,14 @@ export async function saveSession(dir, session) {
 
   await writeAtomic(path.join(dir, INDEX_FILE), index);
   return { id, savedAt: record.savedAt };
-}
+});
 
 export async function loadSession(dir, id) {
   const raw = await readFile(sessionFile(dir, id), 'utf8');
   return JSON.parse(raw);
 }
 
-export async function deleteSession(dir, id) {
+export const deleteSession = serialized(async function deleteSession(dir, id) {
   const file = sessionFile(dir, id);
   try {
     await unlink(file);
@@ -167,13 +168,13 @@ export async function deleteSession(dir, id) {
   const index = (await listSessions(dir)).filter((s) => s.id !== id);
   await writeAtomic(path.join(dir, INDEX_FILE), index);
   return true;
-}
+});
 
 /**
  * Renames a stored session without touching when it was put down: the list is ordered by that,
  * and a name is a label rather than a sitting.
  */
-export async function renameSession(dir, id, name) {
+export const renameSession = serialized(async function renameSession(dir, id, name) {
   const file = sessionFile(dir, id);
   const record = JSON.parse(await readFile(file, 'utf8'));
   record.name = typeof name === 'string' ? name.trim().slice(0, MAX_NAME) : '';
@@ -182,7 +183,7 @@ export async function renameSession(dir, id, name) {
   const index = await listSessions(dir);
   await writeAtomic(path.join(dir, INDEX_FILE), index.map((s) => (s.id === id ? summarize(record) : s)));
   return { id, name: record.name };
-}
+});
 
 /**
  * Stores a copy of a session under a new id, so one position can be played out two ways.
