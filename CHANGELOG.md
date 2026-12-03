@@ -3,6 +3,14 @@
 All notable changes to Midorii, newest first. Entries from `v0.6.16` down are
 Vela's — the charting library Midorii is built on and forked from.
 
+## [Unreleased]
+
+### Changed
+
+- **A sharper app icon on Windows.** The icon now comes in every size Windows asks for, from the
+  small one in a title list to the large one on the desktop, instead of one small picture
+  scaled up or down.
+
 ## [v0.8.0]
 
 ### Added
