@@ -3,7 +3,7 @@
 All notable changes to Midorii, newest first. Entries from `v0.6.16` down are
 Vela's — the charting library Midorii is built on and forked from.
 
-## [Unreleased]
+## [v0.8.0]
 
 ### Added
 
