@@ -545,7 +545,7 @@ export function mountCapitalTrading(opts: CapitalMountOptions): CapitalMount {
     return {
         summary: () => ({
             mllRoom: prop.last().room,
-            realised: journalRows(journal).reduce((sum, row) => sum + row.netPnl, 0),
+            realised: sessionState(journalRows(journal)).realised,
         }),
         unmount(): void {
             controller.stop();

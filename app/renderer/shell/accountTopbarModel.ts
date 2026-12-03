@@ -17,6 +17,7 @@ export interface AccountTopbarSnapshot {
         value: number | null;
         title: string;
     };
+    /** The current trading day's on a live account or a bot, the whole run's on a backtest. */
     realised: number | null;
     unrealised: number | null;
     currency?: string | null;
@@ -52,6 +53,7 @@ export function accountTopbarMetrics(snapshot: AccountTopbarSnapshot): readonly 
     const equity = snapshot.balance != null && snapshot.unrealised != null
         ? snapshot.balance + snapshot.unrealised
         : null;
+    const wholeRun = snapshot.context === 'backtest';
     return [
         {
             id: 'balance',
@@ -80,9 +82,11 @@ export function accountTopbarMetrics(snapshot: AccountTopbarSnapshot): readonly 
         },
         {
             id: 'realised',
-            label: 'RP&L',
+            label: wholeRun ? 'RP&L' : 'DAY P&L',
             value: money(snapshot.realised, true),
-            title: 'Profit and loss already realised by closed positions.',
+            title: wholeRun
+                ? 'Profit and loss already realised by closed positions.'
+                : 'Realised by positions closed in this trading day, which starts at 17:00 New York time.',
             tone: tone(snapshot.realised),
         },
         {

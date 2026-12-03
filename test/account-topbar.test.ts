@@ -28,6 +28,16 @@ describe('account topbar presentation', () => {
         ]));
     });
 
+    it('names the realised figure after the day on an account and after the run on a backtest', () => {
+        const label = (context: AccountTopbarSnapshot['context']): string | undefined => (
+            accountTopbarMetrics(snapshot({ context })).find((metric) => metric.id === 'realised')?.label
+        );
+
+        expect(label('live')).toBe('DAY P&L');
+        expect(label('bot')).toBe('DAY P&L');
+        expect(label('backtest')).toBe('RP&L');
+    });
+
     it('states equity as the balance including the open result', () => {
         const metrics = accountTopbarMetrics(snapshot({ balance: -349.54, unrealised: -25.5 }));
 

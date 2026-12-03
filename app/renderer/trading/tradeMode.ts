@@ -11,6 +11,7 @@ import { openPaperSettings } from './paperSettingsDialog';
 import { clearPaperAccount, loadActiveBroker, loadPaperAccount, paperWriter, saveActiveBroker } from './paperStore';
 import { CapitalController } from './CapitalController';
 import { mountCapitalTrading, type CapitalMount } from './capitalMount';
+import { sessionState } from './riskLimits';
 import { askToArm } from './capitalArmDialog';
 import { BinanceSpotController } from './BinanceSpotController';
 import { mountBinanceSpotTrading, type BinanceSpotMount } from './binanceSpotMount';
@@ -60,6 +61,7 @@ export interface TradeAccountSummary {
     currency: string | null;
     balance: number | null;
     mllRoom: number | null;
+    /** Realised in the trading day under way — see `sessionStart`. */
     realised: number | null;
     unrealised: number | null;
 }
@@ -1126,7 +1128,7 @@ export function installTradeMenu(opts: TradeModeOptions): TradeModeHandle {
                 currency: null,
                 balance: account.cash,
                 mllRoom: mount?.mllRoom() ?? null,
-                realised: account.cash - account.initialBalance,
+                realised: sessionState(paper.history()).realised,
                 unrealised: account.open ?? 0,
             };
         }
@@ -1184,7 +1186,7 @@ export function installTradeMenu(opts: TradeModeOptions): TradeModeHandle {
                 currency: projectx.accountCurrency(),
                 balance: projectx.available(),
                 mllRoom: projectxMountHandle?.mllRoom() ?? null,
-                realised: projectx.history().reduce((sum, trade) => sum + trade.netPnl, 0),
+                realised: sessionState(projectx.history()).realised,
                 unrealised,
             };
         }

@@ -883,6 +883,28 @@ describe('a paper bot', () => {
         expect(runner.capitalController).toBeNull();
     });
 
+    it('states only the current trading day as realised in the account strip', async () => {
+        installStrategy('test-strategy', (ctx) => {
+            if (ctx.index === 9) ctx.order({ side: 'buy', type: 'market', size: 1, bracket: { stopDistance: 2, targetDistance: 20 } });
+        });
+        const feed = fakeProvider(seedBars(10));
+        const runner = makeRunner(feed.provider, testBot({ venue: 'paper' }));
+        await runner.start();
+        feed.feed(bar(10 * MINUTE, 102));
+        runner.flatten('test');
+        runner.stop();
+        await runner.settle();
+        const [closed] = runner.paperController!.history();
+
+        expect(closed!.netPnl).not.toBe(0);
+        expect(runner.accountSummary().realised).toBe(closed!.netPnl);
+
+        vi.setSystemTime(new Date(Date.UTC(2026, 8, 11, 14, 0)));
+
+        expect(runner.accountSummary().realised).toBe(0);
+        expect(runner.paperController!.history()).toHaveLength(1);
+    });
+
     it('is only proven sealed if the detector can see a venue being reached', async () => {
         // The control for the test above: a Capital.com bot reaches the bridge straight away.
         const touched = sealedVenues();

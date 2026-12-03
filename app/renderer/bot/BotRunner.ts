@@ -11,6 +11,7 @@ import { CapitalController } from '../trading/CapitalController';
 import { PaperController } from '../trading/PaperController';
 import { DEFAULT_PAPER_SETTINGS, type PaperSettings } from '../trading/paperSettings';
 import { recordTrade } from '../trading/liveJournal';
+import { sessionState } from '../trading/riskLimits';
 import type {
     MidoriBotAccount,
     MidoriBotAccountSnapshot,
@@ -120,6 +121,7 @@ export type BotStatus = 'stopped' | 'starting' | 'running' | 'stopping' | 'faile
 export interface BotAccountSummary {
     balance: number | null;
     dailyLossRoom: number | null;
+    /** Realised in the trading day under way — see `sessionStart`. Null on a venue account. */
     realised: number | null;
     unrealised: number | null;
     currency: string | null;
@@ -319,7 +321,7 @@ export class BotRunner {
         if (paper) {
             const figures = paper.account();
             balance = figures.cash;
-            realised = figures.cash - figures.initialBalance;
+            realised = sessionState(paper.history()).realised;
             unrealised = figures.open ?? 0;
         } else if (this.capital) {
             const open = this.capital.book().positions.reduce((sum, position) => sum + position.unrealized, 0);

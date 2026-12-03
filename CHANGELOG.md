@@ -7,6 +7,11 @@ Vela's — the charting library Midorii is built on and forked from.
 
 ### Changed
 
+- **The title bar shows today's result.** On a live or paper account and on a bot, the figure
+  that summed every closed trade is now **DAY P&L**: what the trades closed in the current
+  trading day made, with the day starting at 17:00 New York time, as for the daily loss limit.
+  The open result stays beside it, and a backtest still shows the result of the whole run.
+
 - **A sharper app icon on Windows.** The icon now comes in every size Windows asks for, from the
   small one in a title list to the large one on the desktop, instead of one small picture
   scaled up or down.
