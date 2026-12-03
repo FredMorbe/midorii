@@ -28,9 +28,20 @@ describe('account topbar presentation', () => {
         ]));
     });
 
+    it('states equity as the balance including the open result', () => {
+        const metrics = accountTopbarMetrics(snapshot({ balance: -349.54, unrealised: -25.5 }));
+
+        expect(metrics.find((metric) => metric.id === 'equity')).toMatchObject({
+            label: 'EQUITY USD',
+            value: '−375.04',
+            tone: null,
+        });
+    });
+
     it('shows unavailable venue figures as unknown instead of inventing zero', () => {
         const metrics = accountTopbarMetrics(snapshot({ realised: null, unrealised: null }));
 
+        expect(metrics.find((metric) => metric.id === 'equity')).toMatchObject({ value: '—' });
         expect(metrics.find((metric) => metric.id === 'realised')).toMatchObject({ value: '—', tone: null });
         expect(metrics.find((metric) => metric.id === 'unrealised')).toMatchObject({ value: '—', tone: null });
     });

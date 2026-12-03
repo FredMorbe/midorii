@@ -28,7 +28,7 @@ export interface AccountTopbarSnapshot {
 }
 
 export interface AccountTopbarMetric {
-    id: 'balance' | 'limit' | 'realised' | 'unrealised';
+    id: 'balance' | 'equity' | 'limit' | 'realised' | 'unrealised';
     label: string;
     value: string;
     title: string;
@@ -45,15 +45,26 @@ function tone(value: number | null): 'up' | 'down' | null {
     return value > 0 ? 'up' : 'down';
 }
 
-/** Turn account facts into the four compact readouts the title bar paints. */
+/** Turn account facts into the compact readouts the title bar paints. */
 export function accountTopbarMetrics(snapshot: AccountTopbarSnapshot): readonly AccountTopbarMetric[] {
     const currency = snapshot.currency ? ` ${snapshot.currency}` : '';
+    // Unknown if either part is: a missing open result must not pass the balance off as equity.
+    const equity = snapshot.balance != null && snapshot.unrealised != null
+        ? snapshot.balance + snapshot.unrealised
+        : null;
     return [
         {
             id: 'balance',
             label: `BAL${currency}`,
             value: money(snapshot.balance, false),
             title: 'Settled account balance, before the result of any open position.',
+            tone: null,
+        },
+        {
+            id: 'equity',
+            label: `EQUITY${currency}`,
+            value: money(equity, false),
+            title: 'Account balance including the result of open positions.',
             tone: null,
         },
         {

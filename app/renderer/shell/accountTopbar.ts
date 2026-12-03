@@ -9,11 +9,11 @@ const STYLE_ID = 'midorii-account-topbar';
  * The account strip in the title bar — who is trading, how that account is doing, and the
  * lock that ends it.
  *
- * It states the same four figures the on-chart band states (trading/accountBand.ts) and is
+ * It states the account figures the on-chart band states (trading/accountBand.ts) and is
  * built out of the same two pieces: a tracked label over a mono figure. One readout at two
  * sizes rather than two designs.
  *
- * THREE objects, not six. The account is a control, the four figures are ONE panel with
+ * THREE objects, not seven. The account is a control, the figures are ONE panel with
  * hairlines between them, and the lock is a control. A box around every single figure made
  * a readout look like a row of buttons that were not clickable — and since `--vela-surface`
  * IS the bar's own background, those boxes were outlines around nothing. The panel now sits
@@ -156,24 +156,30 @@ const CSS = `
 .midorii-account-lock[disabled] { opacity: 0.42; cursor: default; }
 .midorii-account-lock[hidden] { display: none !important; }
 
-/* A narrow window drops figures from the left, the least urgent news first. Whichever one
-   is left leading loses its rule — a hidden neighbour still matches the sibling selector. */
-@media (max-width: 1500px) {
+/* A narrow window drops figures, the least urgent news first: the settled balance (equity
+   and the open result still imply it), then the limit, then the realised result. With the
+   balance gone equity leads and loses its rule — a hidden neighbour still matches the
+   sibling selector. */
+@media (max-width: 1550px) {
     .midorii-account-topbar { gap: 5px; margin-right: 6px; }
     .midorii-account-picker { width: 160px; padding-left: 8px; }
     .midorii-account-metric { min-width: 78px; padding-inline: 8px; }
 }
-@media (max-width: 1260px) {
-    .midorii-account-picker { width: 124px; }
+@media (max-width: 1490px) {
+    .midorii-account-metric[data-id='balance'] { display: none; }
+    .midorii-account-metric[data-id='equity'] { border-left: none; }
+}
+@media (max-width: 1360px) {
     .midorii-account-metric[data-id='limit'] { display: none; }
 }
-@media (max-width: 1090px) {
-    .midorii-account-metric[data-id='balance'] { display: none; }
-    .midorii-account-metric[data-id='realised'] { border-left: none; }
+@media (max-width: 1280px) {
+    .midorii-account-picker { width: 124px; }
 }
-@media (max-width: 970px) {
+@media (max-width: 1250px) {
     .midorii-account-metric[data-id='realised'] { display: none; }
-    .midorii-account-metric[data-id='unrealised'] { border-left: none; }
+}
+@media (max-width: 1070px) {
+    .midorii-account-picker { width: 84px; }
 }
 `;
 
@@ -215,7 +221,7 @@ export function mountAccountTopbar(host: HTMLElement): AccountTopbarHandle {
     const figures = doc.createElement('span');
     figures.className = 'midorii-account-metrics';
     const metrics = new Map<string, { el: HTMLElement; label: HTMLElement; value: HTMLElement }>();
-    for (const id of ['balance', 'limit', 'realised', 'unrealised'] as const) {
+    for (const id of ['balance', 'equity', 'limit', 'realised', 'unrealised'] as const) {
         const metric = doc.createElement('span');
         metric.className = 'midorii-account-metric';
         metric.dataset.id = id;

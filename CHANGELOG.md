@@ -7,6 +7,10 @@ Vela's — the charting library Midorii is built on and forked from.
 
 ### Added
 
+- **See what the account is worth right now.** The account strip in the title bar now states
+  equity beside the balance: the settled balance plus the result of the open positions it
+  shows as unrealised.
+
 - **Follow the whole accumulation, manipulation and distribution cycle.** A new chart study,
   AMD Fable, boxes a tight range, the sweep of one of its edges, and the move that follows on
   the other side. A distribution is only drawn once a candle has closed beyond the opposite
